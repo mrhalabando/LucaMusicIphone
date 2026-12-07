@@ -1,0 +1,16 @@
+{
+  "name": "lucamusic-iphone",
+  "version": "1.0.0",
+  "description": "LucaMusic standalone iOS app with iOS frosted glass UI and on-device InnerTube engine",
+  "private": true,
+  "scripts": {
+    "cap:sync": "npx cap sync ios"
+  },
+  "dependencies": {
+    "@capacitor/core": "^6.2.0",
+    "@capacitor/ios": "^6.2.0"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^6.2.0"
+  }
+}

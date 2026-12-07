@@ -1,0 +1,16 @@
+{
+  "appId": "com.luca.lucamusic",
+  "appName": "LucaMusic",
+  "webDir": "www",
+  "plugins": {
+    "CapacitorHttp": {
+      "enabled": true
+    }
+  },
+  "ios": {
+    "contentInset": "never",
+    "backgroundColor": "#0c0d11",
+    "allowsLinkPreview": false,
+    "scrollEnabled": false
+  }
+}

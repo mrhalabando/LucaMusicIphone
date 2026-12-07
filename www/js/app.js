@@ -1,0 +1,765 @@
+/**
+ * Frame-Rate-Independent Smooth Inertial Wheel Scroll Controller
+ */
+class SmoothScrollController {
+  constructor(element) {
+    this.el = element;
+    if (!this.el) return;
+    this.targetY = this.el.scrollTop;
+    this.currentY = this.el.scrollTop;
+    this.isAnimating = false;
+    this.lastTime = 0;
+
+    this.el.addEventListener('wheel', (e) => {
+      if (e.ctrlKey || e.defaultPrevented) return;
+      const maxScroll = this.el.scrollHeight - this.el.clientHeight;
+      if (maxScroll <= 0) return;
+
+      e.preventDefault();
+      if (!this.isAnimating) {
+        this.currentY = this.el.scrollTop;
+        this.targetY = this.el.scrollTop;
+      }
+
+      const rawDelta = e.deltaMode === 1 ? e.deltaY * 36 : (e.deltaMode === 2 ? e.deltaY * 320 : e.deltaY);
+      this.targetY = Math.max(0, Math.min(maxScroll, this.targetY + rawDelta * 0.88));
+
+      if (!this.isAnimating) {
+        this.isAnimating = true;
+        this.lastTime = performance.now();
+        requestAnimationFrame((now) => this.step(now));
+      }
+    }, { passive: false });
+
+    this.el.addEventListener('scroll', () => {
+      if (!this.isAnimating) {
+        this.currentY = this.el.scrollTop;
+        this.targetY = this.el.scrollTop;
+      }
+    }, { passive: true });
+  }
+
+  reset() {
+    if (!this.el) return;
+    this.isAnimating = false;
+    this.currentY = 0;
+    this.targetY = 0;
+    this.el.scrollTop = 0;
+  }
+
+  step(now) {
+    if (!this.el || !this.isAnimating) return;
+    const dt = Math.min(0.05, Math.max(0.001, (now - this.lastTime) / 1000));
+    this.lastTime = now;
+
+    const maxScroll = Math.max(0, this.el.scrollHeight - this.el.clientHeight);
+    this.targetY = Math.min(this.targetY, maxScroll);
+
+    const diff = this.targetY - this.currentY;
+    if (Math.abs(diff) > 0.2) {
+      // Smooth exponential decay (butter-smooth glide at 60Hz, 120Hz, or 240Hz)
+      const factor = 1 - Math.exp(-10.5 * dt);
+      this.currentY += diff * factor;
+      this.el.scrollTop = this.currentY;
+      requestAnimationFrame((t) => this.step(t));
+    } else {
+      this.currentY = this.targetY;
+      this.el.scrollTop = this.targetY;
+      this.isAnimating = false;
+    }
+  }
+}
+
+/**
+ * LucaMusic Main Application Controller
+ */
+class App {
+  constructor() {
+    this.player = new MusicPlayer();
+    this.lyricsEngine = new LyricsEngine(
+      document.getElementById('lyricsContent'),
+      document.getElementById('lyricsSongTitle'),
+      document.getElementById('lyricsSongArtist')
+    );
+    this.lyricsEngine.setAudioElement(this.player.audio);
+    this.player.lyricsEngine = this.lyricsEngine;
+
+    this.currentView = 'liked';
+    this.lastMainView = 'liked';
+    this.viewHistory = ['liked'];
+    this.historyPos = 0;
+    this.searchDebounceTimer = null;
+    this.likedTracks = [];
+    this.searchRequestId = 0;
+    this.linkLookups = new Map();
+
+    this.initElements();
+    this.initSmoothScrolling();
+    this.bindEvents();
+    this.loadInitialData();
+    this.bindKeyboardShortcuts();
+  }
+
+  initElements() {
+    this.contentArea = document.getElementById('contentArea');
+    this.navItems = document.querySelectorAll('.nav-item');
+    this.viewPanels = document.querySelectorAll('.view-panel');
+    this.brandBtn = document.getElementById('brandBtn');
+    this.navBackBtn = document.getElementById('navBackBtn');
+    this.navForwardBtn = document.getElementById('navForwardBtn');
+    this.likedCountBadge = document.getElementById('likedCountBadge');
+
+    // Search
+    this.searchInput = document.getElementById('searchInput');
+    this.searchClearBtn = document.getElementById('searchClearBtn');
+    this.searchSuggestions = document.getElementById('searchSuggestions');
+    this.searchEmptyState = document.getElementById('searchEmptyState');
+    this.searchResultsContainer = document.getElementById('searchResultsContainer');
+    this.searchResultsList = document.getElementById('searchResultsList');
+    this.searchQueryTitle = document.getElementById('searchQueryTitle');
+
+    // Liked Songs View
+    this.likedSongsStats = document.getElementById('likedSongsStats');
+    this.likedSongsList = document.getElementById('likedSongsList');
+    this.playAllLikedBtn = document.getElementById('playAllLikedBtn');
+    this.shuffleLikedBtn = document.getElementById('shuffleLikedBtn');
+    this.likedBannerImg = document.getElementById('likedBannerImg');
+    this.likedBannerPlaceholder = document.getElementById('likedBannerPlaceholder');
+
+    // History View
+    this.historySongsStats = document.getElementById('historySongsStats');
+    this.historySongsList = document.getElementById('historySongsList');
+    this.playAllHistoryBtn = document.getElementById('playAllHistoryBtn');
+    this.historyBannerImg = document.getElementById('historyBannerImg');
+    this.historyBannerPlaceholder = document.getElementById('historyBannerPlaceholder');
+
+    // Tool toggles
+    this.lyricsBtn = document.getElementById('lyricsBtn');
+    this.queueToggleBtn = document.getElementById('queueToggleBtn');
+    this.queueDrawer = document.getElementById('queueDrawer');
+    this.queueList = document.getElementById('queueList');
+  }
+
+  initSmoothScrolling() {
+    this.contentScroller = new SmoothScrollController(this.contentArea);
+    this.queueScroller = new SmoothScrollController(this.queueList);
+  }
+
+  bindEvents() {
+    this.navItems.forEach(item => {
+      item.addEventListener('click', () => {
+        const view = item.dataset.view;
+        this.switchView(view);
+        if (view === 'search') {
+          this.searchInput.focus();
+        }
+      });
+    });
+
+    this.brandBtn?.addEventListener('click', () => {
+      this.switchView('liked');
+    });
+
+    this.navBackBtn?.addEventListener('click', () => {
+      if (this.historyPos > 0) {
+        this.historyPos--;
+        this.switchView(this.viewHistory[this.historyPos], false);
+      }
+    });
+
+    this.navForwardBtn?.addEventListener('click', () => {
+      if (this.historyPos < this.viewHistory.length - 1) {
+        this.historyPos++;
+        this.switchView(this.viewHistory[this.historyPos], false);
+      }
+    });
+
+    // Search input & debouncing
+    this.searchInput.addEventListener('input', (e) => {
+      const q = e.target.value;
+      this.updateSearchClearState();
+
+      if (!q.trim()) {
+        this.searchSuggestions.style.display = 'none';
+        this.searchResultsContainer.style.display = 'none';
+        if (this.searchEmptyState) this.searchEmptyState.style.display = 'flex';
+        clearTimeout(this.searchDebounceTimer);
+        return;
+      }
+
+      clearTimeout(this.searchDebounceTimer);
+      this.searchDebounceTimer = setTimeout(() => {
+        if (q.trim().length >= 2) {
+          if (this.extractYouTubeId(q)) {
+            // Pasted a YouTube link: skip suggestions and look up that exact video
+            this.searchSuggestions.style.display = 'none';
+            this.performSearch(q.trim(), true);
+          } else {
+            this.fetchSuggestions(q.trim());
+            this.performSearch(q.trim(), false);
+          }
+        }
+      }, 240);
+    });
+
+    this.searchInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        const q = this.searchInput.value.trim();
+        if (q) {
+          this.searchSuggestions.style.display = 'none';
+          this.performSearch(q, true);
+        }
+      }
+    });
+
+    this.searchClearBtn?.addEventListener('click', () => {
+      this.searchInput.value = '';
+      this.updateSearchClearState();
+      this.searchSuggestions.style.display = 'none';
+      this.searchResultsContainer.style.display = 'none';
+      if (this.searchEmptyState) this.searchEmptyState.style.display = 'flex';
+      this.searchInput.focus();
+    });
+
+    document.addEventListener('click', (e) => {
+      if (!e.target.closest('.search-container')) {
+        this.searchSuggestions.style.display = 'none';
+      }
+    });
+
+    // Toggle lyrics view from bottom bar button
+    this.lyricsBtn?.addEventListener('click', () => {
+      if (this.currentView === 'lyrics') {
+        this.switchView(this.lastMainView || 'liked');
+      } else {
+        this.switchView('lyrics');
+        if (this.player.currentTrack) {
+          this.lyricsEngine.loadLyrics(this.player.currentTrack);
+        }
+      }
+    });
+
+    // Toggle queue drawer with smooth animation
+    this.queueToggleBtn?.addEventListener('click', () => {
+      this.queueDrawer.classList.toggle('hidden');
+      this.queueToggleBtn.classList.toggle('active', !this.queueDrawer.classList.contains('hidden'));
+    });
+
+    // Import desktop library JSON onto iPhone
+    const importBtn = document.getElementById('importLibraryBtn');
+    const importInput = document.getElementById('importLibraryInput');
+    if (importBtn && importInput) {
+      importBtn.addEventListener('click', () => importInput.click());
+      importInput.addEventListener('change', async (e) => {
+        const file = e.target.files && e.target.files[0];
+        if (!file) return;
+        try {
+          const text = await file.text();
+          const res = window.LucaMobileLibrary?.importJson(text);
+          await this.updateLikedCount();
+          await this.loadLikedSongs();
+          this.showToast(`Imported ${res?.added || 0} songs (${res?.total || 0} total)`);
+        } catch (err) {
+          this.showToast('Invalid library file');
+        } finally {
+          importInput.value = '';
+        }
+      });
+    }
+  }
+
+  updateSearchClearState() {
+    const hasText = this.searchInput.value.length > 0;
+    if (this.searchClearBtn) {
+      this.searchClearBtn.style.display = hasText ? 'inline-flex' : 'none';
+    }
+  }
+
+  bindKeyboardShortcuts() {
+    document.addEventListener('keydown', (e) => {
+      if (['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName)) {
+        if (e.key === 'Escape') {
+          document.activeElement.blur();
+          this.searchSuggestions.style.display = 'none';
+        }
+        return;
+      }
+
+      if ((e.ctrlKey && e.key.toLowerCase() === 'k') || e.key === '/') {
+        e.preventDefault();
+        this.switchView('search');
+        this.searchInput.focus();
+      } else if (e.key === ' ') {
+        e.preventDefault();
+        this.player.togglePlay();
+      } else if (e.key === 'k' || e.key === 'K') {
+        this.player.playNext();
+      } else if (e.key === 'j' || e.key === 'J') {
+        this.player.playPrevious();
+      } else if (e.key === 's' || e.key === 'S') {
+        this.player.toggleShuffle();
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        this.player.audio.currentTime += 5;
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        this.player.audio.currentTime = Math.max(0, this.player.audio.currentTime - 5);
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        this.player.setVolume(Math.min(1, this.player.volume + 0.05));
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        this.player.setVolume(Math.max(0, this.player.volume - 0.05));
+      } else if (e.key === 'm' || e.key === 'M') {
+        this.player.toggleMute();
+      } else if (e.key === 'r' || e.key === 'R') {
+        this.player.toggleRepeat();
+      } else if (e.key === 'l' || e.key === 'L') {
+        this.lyricsBtn?.click();
+      }
+    });
+  }
+
+  async loadInitialData() {
+    await this.updateLikedCount();
+    await this.loadLikedSongs();
+  }
+
+  switchView(viewName, recordHistory = true) {
+    if (!viewName) return;
+    if (window.innerWidth <= 860 && this.queueDrawer && !this.queueDrawer.classList.contains('hidden')) {
+      this.queueDrawer.classList.add('hidden');
+      this.queueToggleBtn?.classList.remove('active');
+    }
+    if (viewName !== 'lyrics') {
+      this.lastMainView = viewName;
+    }
+    this.currentView = viewName;
+
+    if (recordHistory && this.viewHistory[this.historyPos] !== viewName) {
+      this.viewHistory = this.viewHistory.slice(0, this.historyPos + 1);
+      this.viewHistory.push(viewName);
+      this.historyPos = this.viewHistory.length - 1;
+    }
+
+    this.navItems.forEach(item => {
+      item.classList.toggle('active', item.dataset.view === viewName);
+    });
+
+    this.viewPanels.forEach(panel => {
+      panel.classList.remove('active');
+      panel.style.display = 'none';
+    });
+
+    const target = document.getElementById(`${viewName}View`);
+    if (target) {
+      target.style.display = 'flex';
+      void target.offsetWidth;
+      target.classList.add('active');
+    }
+
+    if (this.contentScroller) {
+      this.contentScroller.reset();
+    }
+
+    if (this.lyricsBtn) {
+      this.lyricsBtn.classList.toggle('active', viewName === 'lyrics');
+    }
+
+    if (viewName === 'liked') this.loadLikedSongs();
+    if (viewName === 'history') this.loadHistory();
+    if (viewName === 'lyrics' && this.player.currentTrack) {
+      this.lyricsEngine.loadLyrics(this.player.currentTrack);
+    }
+  }
+
+  async fetchSuggestions(query) {
+    try {
+      const resp = await fetch(`/api/suggestions?q=${encodeURIComponent(query)}`);
+      const data = await resp.json();
+      const list = data.suggestions || [];
+      if (list.length === 0 || document.activeElement !== this.searchInput || this.extractYouTubeId(this.searchInput.value)) {
+        this.searchSuggestions.style.display = 'none';
+        return;
+      }
+
+      this.searchSuggestions.innerHTML = '';
+      list.slice(0, 6).forEach(itemText => {
+        const div = document.createElement('div');
+        div.className = 'search-suggestion-item';
+        div.innerHTML = `
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <circle cx="11" cy="11" r="7"/><path d="m16.2 16.2 4.3 4.3"/>
+          </svg>
+          <span>${itemText}</span>
+        `;
+        div.addEventListener('click', () => {
+          this.searchInput.value = itemText;
+          this.updateSearchClearState();
+          this.searchSuggestions.style.display = 'none';
+          this.performSearch(itemText, true);
+        });
+        this.searchSuggestions.appendChild(div);
+      });
+      this.searchSuggestions.style.display = 'block';
+    } catch (e) {
+      this.searchSuggestions.style.display = 'none';
+    }
+  }
+
+  async performSearch(query, isExplicit = false) {
+    const requestId = ++this.searchRequestId;
+    const linkVideoId = this.extractYouTubeId(query);
+    if (linkVideoId) {
+      return this.performLinkLookup(linkVideoId, requestId);
+    }
+
+    if (this.currentView !== 'search') this.switchView('search');
+    if (this.searchEmptyState) this.searchEmptyState.style.display = 'none';
+    this.searchResultsContainer.style.display = 'block';
+    this.searchQueryTitle.textContent = `Results for "${query}"`;
+
+    if (isExplicit) {
+      this.searchResultsList.innerHTML = '<div class="spinner"></div>';
+    }
+
+    try {
+      const resp = await fetch(`/api/search?q=${encodeURIComponent(query)}`);
+      const data = await resp.json();
+      if (requestId !== this.searchRequestId) return;
+      this.renderTrackList(this.searchResultsList, data.results || []);
+    } catch (e) {
+      if (requestId !== this.searchRequestId) return;
+      this.searchResultsList.innerHTML = '<div style="color: var(--text-muted); padding: 20px;">Search request failed. Please try again.</div>';
+    }
+  }
+
+  /**
+   * Returns the 11-character video ID if `text` is a YouTube / YouTube Music link, otherwise null.
+   * Handles youtube.com/watch?v=, youtu.be/, music.youtube.com, m.youtube.com, /shorts/, /embed/, /live/.
+   */
+  extractYouTubeId(text) {
+    if (!text) return null;
+    let raw = String(text).trim();
+    if (!/youtu\.?be/i.test(raw)) return null;
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) raw = `https://${raw}`;
+
+    let url;
+    try {
+      url = new URL(raw);
+    } catch (e) {
+      return null;
+    }
+
+    const host = url.hostname.toLowerCase().replace(/^(www\.|m\.|music\.)/, '');
+    let id = null;
+    if (host === 'youtu.be') {
+      id = url.pathname.split('/')[1];
+    } else if (host === 'youtube.com' || host === 'youtube-nocookie.com') {
+      id = url.searchParams.get('v');
+      if (!id) {
+        const m = url.pathname.match(/^\/(?:shorts|embed|live|v|e)\/([^/?#]+)/);
+        if (m) id = m[1];
+      }
+    }
+    return id && /^[A-Za-z0-9_-]{11}$/.test(id) ? id : null;
+  }
+
+  /**
+   * Looks up the exact video from a pasted YouTube link and shows it as the only result.
+   */
+  async performLinkLookup(videoId, requestId) {
+    if (this.currentView !== 'search') this.switchView('search');
+    if (this.searchEmptyState) this.searchEmptyState.style.display = 'none';
+    this.searchResultsContainer.style.display = 'block';
+    this.searchQueryTitle.textContent = 'From YouTube link';
+    this.searchResultsList.innerHTML = '<div class="spinner"></div>';
+
+    // Reuse an in-flight/finished lookup so typing + Enter don't extract the same video twice
+    let lookup = this.linkLookups.get(videoId);
+    if (!lookup) {
+      lookup = fetch(`/api/stream/${encodeURIComponent(videoId)}`).then(resp => {
+        if (!resp.ok) throw new Error(`Link lookup failed (${resp.status})`);
+        return resp.json();
+      });
+      this.linkLookups.set(videoId, lookup);
+      lookup.catch(() => this.linkLookups.delete(videoId));
+    }
+
+    try {
+      const info = await lookup;
+      if (requestId !== this.searchRequestId) return;
+      this.renderTrackList(this.searchResultsList, [this.buildTrackFromLinkInfo(videoId, info)]);
+    } catch (e) {
+      if (requestId !== this.searchRequestId) return;
+      this.searchResultsList.innerHTML = '<div style="color: var(--text-muted); padding: 20px;">Couldn\'t load that YouTube link. Check the link and try again.</div>';
+    }
+  }
+
+  buildTrackFromLinkInfo(videoId, info) {
+    let title = String(info.title || '').trim() || 'Unknown Title';
+    let artist = String(info.artist || '').trim()
+      .replace(/\s+-\s+topic$/i, '')
+      .replace(/\s*vevo$/i, '')
+      .trim();
+
+    // Music videos are usually titled "Artist - Song"; split that into artist + title.
+    // Skip titles like "Song - Remastered 2009" where the right side is just a version tag.
+    const parts = title.split(/\s+[-–—]\s+/);
+    if (parts.length >= 2) {
+      const norm = (s) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
+      const left = norm(parts[0]);
+      const channel = norm(artist);
+      const leftIsChannel = left.length >= 3 && channel.length >= 3 && (left.includes(channel) || channel.includes(left));
+      const rightOutsideBrackets = parts.slice(1).join(' ').replace(/[(\[][^)\]]*[)\]]/g, '');
+      const rightIsVersionTag = /\b(?:remaster(?:ed)?|remix|live|version|edit|mix|acoustic|mono|stereo|radio|demo|instrumental|bonus|extended|reprise|sped up|slowed)\b/i.test(rightOutsideBrackets);
+      if (leftIsChannel || (parts.length === 2 && !rightIsVersionTag)) {
+        artist = parts[0].trim();
+        title = parts.slice(1).join(' - ').trim();
+      }
+    }
+
+    // Drop video-only tags like "(Official Music Video)" or "[Lyrics]"
+    const cleanedTitle = title
+      .replace(/\s*[(\[][^)\]]*\b(?:official|lyrics?|audio|video|visuali[sz]er|hd|hq|4k|mv)\b[^)\]]*[)\]]/gi, '')
+      .trim();
+    if (cleanedTitle) title = cleanedTitle;
+
+    const duration = parseInt(info.duration, 10) || 0;
+    return {
+      id: videoId,
+      title,
+      artist: artist || 'Unknown Artist',
+      album: '',
+      duration,
+      duration_formatted: info.duration_formatted || '0:00',
+      thumbnail: info.thumbnail || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+    };
+  }
+
+  renderTrackList(container, tracks) {
+    if (!container) return;
+    container.innerHTML = '';
+    if (!tracks || tracks.length === 0) {
+      container.innerHTML = '<div style="color: var(--text-muted); padding: 24px 12px;">No tracks found.</div>';
+      return;
+    }
+
+    tracks.forEach((track, index) => {
+      const trackId = track.id || track.video_id;
+      const ytDefaultThumb = trackId ? `https://i.ytimg.com/vi/${trackId}/hqdefault.jpg` : 'assets/logo.png';
+      let thumb = track.thumbnail || track.thumbnail_url || track.cover_url || '';
+      if (!thumb || thumb.includes('logo.png') || thumb.includes('icon.')) {
+        thumb = ytDefaultThumb;
+      }
+      track.id = trackId;
+      track.thumbnail = thumb;
+
+      const isPlaying = this.player.currentTrack && (this.player.currentTrack.id === trackId || this.player.currentTrack.video_id === trackId);
+
+      const row = document.createElement('div');
+      row.className = `track-row ${isPlaying ? 'playing' : ''}`;
+      row.dataset.trackId = trackId;
+      row.innerHTML = `
+        <div class="row-index">${index + 1}</div>
+        <img src="${thumb}" class="row-thumb" loading="lazy" onerror="if(this.src!=='${ytDefaultThumb}'){this.src='${ytDefaultThumb}';}else{this.onerror=null;this.src='assets/logo.png';}">
+        <div class="row-info">
+          <div class="row-title">${track.title}</div>
+          <div class="row-artist">${track.artist}</div>
+        </div>
+        <div class="row-album">${track.album || track.artist || '-'}</div>
+        <div class="row-duration">${track.duration_formatted || '0:00'}</div>
+        <div class="row-actions">
+          <button class="like-btn" type="button" data-action="like">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 20.4s-7.5-4.7-7.5-10.3A4.4 4.4 0 0 1 12 7.1a4.4 4.4 0 0 1 7.5 3c0 5.6-7.5 10.3-7.5 10.3Z"/>
+            </svg>
+          </button>
+        </div>
+      `;
+
+      const setRowLikedState = (liked) => {
+        const btn = row.querySelector('.like-btn');
+        if (!btn) return;
+        btn.classList.toggle('liked', liked);
+        btn.innerHTML = liked
+          ? `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 20.4s-7.5-4.7-7.5-10.3A4.4 4.4 0 0 1 12 7.1a4.4 4.4 0 0 1 7.5 3c0 5.6-7.5 10.3-7.5 10.3Z"/></svg>`
+          : `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20.4s-7.5-4.7-7.5-10.3A4.4 4.4 0 0 1 12 7.1a4.4 4.4 0 0 1 7.5 3c0 5.6-7.5 10.3-7.5 10.3Z"/></svg>`;
+      };
+
+      fetch(`/api/likes/${track.id}`).then(r => r.json()).then(d => {
+        if (d.liked) setRowLikedState(true);
+      }).catch(() => {});
+
+      row.addEventListener('click', async (e) => {
+        const likeBtn = e.target.closest('[data-action="like"]');
+        if (likeBtn) {
+          e.stopPropagation();
+          const isLiked = likeBtn.classList.contains('liked');
+          if (isLiked) {
+            await fetch(`/api/likes/${track.id}`, { method: 'DELETE' });
+            setRowLikedState(false);
+            this.showToast("Removed from Liked Songs");
+          } else {
+            await fetch('/api/likes', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(track)
+            });
+            setRowLikedState(true);
+            this.showToast("Added to Liked Songs");
+          }
+          if (this.player.currentTrack && (this.player.currentTrack.id === track.id || this.player.currentTrack.video_id === track.id)) {
+            this.player.checkIfLiked(track.id);
+          }
+          this.updateLikedCount();
+          return;
+        }
+
+        document.querySelectorAll('.track-row').forEach(r => r.classList.remove('playing'));
+        row.classList.add('playing');
+        if (container === this.searchResultsList) {
+          this.player.playSearchTrack(track);
+        } else {
+          this.player.playTrack(track, tracks);
+        }
+      });
+
+      container.appendChild(row);
+    });
+  }
+
+  async loadLikedSongs() {
+    if (!this.likedSongsList.hasChildNodes() || this.likedSongsList.children.length === 0) {
+      this.likedSongsList.innerHTML = '<div class="spinner"></div>';
+    }
+    try {
+      const resp = await fetch('/api/likes');
+      const data = await resp.json();
+      const likes = data.likes || [];
+      this.likedTracks = likes;
+
+      if (this.likedSongsStats) {
+        this.likedSongsStats.textContent = `${likes.length} song${likes.length === 1 ? '' : 's'}`;
+      }
+
+      if (likes.length > 0 && this.likedBannerImg) {
+        const firstId = likes[0].id || likes[0].video_id;
+        const thumb = likes[0].thumbnail || (firstId ? `https://i.ytimg.com/vi/${firstId}/hqdefault.jpg` : '');
+        if (thumb && !thumb.includes('logo.png')) {
+          this.likedBannerImg.src = thumb;
+          this.likedBannerImg.style.display = 'block';
+          if (this.likedBannerPlaceholder) this.likedBannerPlaceholder.style.display = 'none';
+        }
+      }
+
+      this.renderTrackList(this.likedSongsList, likes);
+
+      if (this.playAllLikedBtn) {
+        this.playAllLikedBtn.onclick = () => {
+          if (likes.length > 0) this.player.playTrack(likes[0], likes);
+        };
+      }
+      if (this.shuffleLikedBtn) {
+        this.shuffleLikedBtn.onclick = () => {
+          if (likes.length > 0) {
+            const shuffled = [...likes];
+            for (let i = shuffled.length - 1; i > 0; i--) {
+              const j = Math.floor(Math.random() * (i + 1));
+              [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+            }
+            this.player.playTrack(shuffled[0], shuffled);
+          }
+        };
+      }
+    } catch (e) {
+      this.likedSongsList.innerHTML = '<div style="color: var(--text-muted); padding: 20px;">Failed to load liked songs.</div>';
+    }
+  }
+
+  async updateLikedCount() {
+    try {
+      const resp = await fetch('/api/likes');
+      const data = await resp.json();
+      const count = data.likes ? data.likes.length : 0;
+      if (this.likedCountBadge) this.likedCountBadge.textContent = count;
+    } catch (e) {}
+  }
+
+  async loadHistory() {
+    if (!this.historySongsList.hasChildNodes() || this.historySongsList.children.length === 0) {
+      this.historySongsList.innerHTML = '<div class="spinner"></div>';
+    }
+    try {
+      const resp = await fetch('/api/history');
+      const data = await resp.json();
+      const history = data.history || [];
+
+      if (this.historySongsStats) {
+        this.historySongsStats.textContent = `${history.length} track${history.length === 1 ? '' : 's'}`;
+      }
+
+      if (history.length > 0 && this.historyBannerImg) {
+        const firstId = history[0].id || history[0].video_id;
+        const thumb = history[0].thumbnail || (firstId ? `https://i.ytimg.com/vi/${firstId}/hqdefault.jpg` : '');
+        if (thumb && !thumb.includes('logo.png')) {
+          this.historyBannerImg.src = thumb;
+          this.historyBannerImg.style.display = 'block';
+          if (this.historyBannerPlaceholder) this.historyBannerPlaceholder.style.display = 'none';
+        }
+      }
+
+      this.renderTrackList(this.historySongsList, history);
+
+      if (this.playAllHistoryBtn) {
+        this.playAllHistoryBtn.onclick = () => {
+          if (history.length > 0) this.player.playTrack(history[0], history);
+        };
+      }
+    } catch (e) {
+      this.historySongsList.innerHTML = '<div style="color: var(--text-muted); padding: 20px;">Failed to load history.</div>';
+    }
+  }
+
+  showToast(message) {
+    const container = document.getElementById('toastContainer');
+    if (!container) return;
+    const toast = document.createElement('div');
+    toast.className = 'toast';
+    toast.textContent = message;
+    container.appendChild(toast);
+    setTimeout(() => {
+      toast.remove();
+    }, 2600);
+  }
+}
+
+function sendWinMessage(msg) {
+  if (window.electronAPI) {
+    if (msg === 'minimize') window.electronAPI.minimize();
+    if (msg === 'maximize') window.electronAPI.maximize();
+    if (msg === 'close') window.electronAPI.close();
+  } else if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
+    window.chrome.webview.postMessage(msg);
+  } else if (window.pywebview && window.pywebview.api) {
+    if (msg === 'drag' && window.pywebview.api.start_drag) window.pywebview.api.start_drag();
+    if (msg === 'minimize' && window.pywebview.api.minimize) window.pywebview.api.minimize();
+    if (msg === 'maximize' && window.pywebview.api.toggle_maximize) window.pywebview.api.toggle_maximize();
+    if (msg === 'close' && window.pywebview.api.close) window.pywebview.api.close();
+  }
+}
+
+window.addEventListener('DOMContentLoaded', () => {
+  window.app = new App();
+
+  // Only allow dragging from the top bar
+  document.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    if (e.target.closest('input, button, a, .search-container, .window-controls')) {
+      return;
+    }
+    if (e.target.closest('.top-header')) {
+      sendWinMessage('drag');
+    }
+  });
+});
