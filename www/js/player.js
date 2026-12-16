@@ -100,13 +100,45 @@ class NativeAudioProxy {
   }
 
   _invoke(method, args = {}) {
-    if (this.plugin && typeof this.plugin[method] === 'function') {
-      return this.plugin[method](args);
+    try {
+      if (this.plugin && typeof this.plugin[method] === 'function') {
+        return Promise.resolve(this.plugin[method](args));
+      }
+      if (window.Capacitor && typeof window.Capacitor.nativePromise === 'function') {
+        return Promise.resolve(window.Capacitor.nativePromise('LucaAudio', method, args));
+      }
+      return Promise.resolve({});
+    } catch (e) {
+      return Promise.reject(e);
     }
-    if (window.Capacitor && typeof window.Capacitor.nativePromise === 'function') {
-      return window.Capacitor.nativePromise('LucaAudio', method, args);
-    }
-    return Promise.resolve({});
+  }
+
+  _withTimeout(promise, ms, label = 'operation') {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          reject(new Error(`${label} timed out`));
+        }
+      }, ms);
+      Promise.resolve(promise).then(
+        (val) => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            resolve(val);
+          }
+        },
+        (err) => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            reject(err);
+          }
+        }
+      );
+    });
   }
 
   _emit(event, payload) {
@@ -161,11 +193,22 @@ class NativeAudioProxy {
     this._lastSyncAt = performance.now();
     this._duration = Number(options.duration) || 0;
     this._src = options.url || '';
-    const res = await this._invoke('loadTrack', options);
+    const res = await this._withTimeout(this._invoke('loadTrack', options), 8000, 'loadTrack');
     if (res && Number.isFinite(Number(res.duration)) && Number(res.duration) > 0) {
       this._duration = Number(res.duration);
     }
     return res;
+  }
+
+  stop() {
+    this._paused = true;
+    this._currentTime = 0;
+    this._lastSyncAt = performance.now();
+    return this._invoke('stop', {}).catch(() => {});
+  }
+
+  setVisualizerActive(active) {
+    return this._invoke('setVisualizerActive', { active: Boolean(active) }).catch(() => {});
   }
 
   setEqualizer(gains) {
@@ -199,7 +242,7 @@ class NativeAudioProxy {
   pause() {
     this._paused = true;
     this._lastSyncAt = performance.now();
-    return this._invoke('pause', {});
+    return this._invoke('pause', {}).catch(() => {});
   }
 }
 
@@ -213,6 +256,7 @@ class MusicPlayer {
       ? window.Capacitor.Plugins.LucaAudio
       : null;
     this.nativeAudio = nativePlugin ? new NativeAudioProxy(nativePlugin) : null;
+    this.htmlAudio = htmlAudio;
     this.audio = this.nativeAudio || htmlAudio;
     this.expectedTrackDuration = 0;
     this.currentTrack = null;
@@ -220,6 +264,8 @@ class MusicPlayer {
     this.originalQueue = [];
     this.currentIndex = -1;
     this.isPlaying = false;
+    this.isLoadingTrack = false;
+    this.pausedByUserDuringLoad = false;
     this.isShuffle = false;
     this.repeatMode = 'none'; // 'none' | 'all' | 'one'
     this.volume = 0.8;
@@ -718,6 +764,19 @@ class MusicPlayer {
     this.nativeAudio?.haptic(style);
   }
 
+  setVisualizerActive(isOpen) {
+    const active = Boolean(isOpen);
+    if (this.visualizer) {
+      this.visualizer.isVisible = active;
+      if (active && this.isPlaying) {
+        this.visualizer.start();
+      } else if (!active) {
+        this.visualizer.stop();
+      }
+    }
+    this.nativeAudio?.setVisualizerActive(active);
+  }
+
   initMiniplayerSwipe() {
     const playerBar = document.querySelector('.player-bar');
     const trackInfo = playerBar?.querySelector('.player-track-info');
@@ -733,9 +792,11 @@ class MusicPlayer {
     let deadzone = 18;
     let crossedThreshold = false;
     let suppressClickUntil = 0;
+    let lastSwipeCommitAt = 0;
     let snapResetTimer = null;
 
     const EXCLUDED_SELECTORS = '#seekWrapper, #seekTrack, .seekbar-container, #volumeWrapper, #volumeTrack, .volume-container, .speed-popup, .tuner-popup, input';
+    const normalizeElement = (node) => (node && node.nodeType === 1 ? node : node?.parentElement || null);
 
     // Suppress ghost click ONLY when a deliberate swipe gesture actually engaged
     playerBar.addEventListener('click', (e) => {
@@ -773,7 +834,8 @@ class MusicPlayer {
         intent = 'cancel';
         return;
       }
-      if (e.target.closest(EXCLUDED_SELECTORS)) {
+      const targetEl = normalizeElement(e.target);
+      if (targetEl?.closest(EXCLUDED_SELECTORS)) {
         intent = 'cancel';
         return;
       }
@@ -784,7 +846,7 @@ class MusicPlayer {
       lastTime = performance.now();
       vx = 0;
       crossedThreshold = false;
-      startedOnButton = Boolean(e.target.closest('button'));
+      startedOnButton = Boolean(targetEl?.closest('button'));
       deadzone = startedOnButton ? 30 : 18;
       intent = 'pending';
     }, { passive: true });
@@ -863,14 +925,18 @@ class MusicPlayer {
 
       resetBarSpring();
 
-      if (shouldSwitch) {
+      const now = performance.now();
+      if (shouldSwitch && (now - lastSwipeCommitAt) > 240) {
+        lastSwipeCommitAt = now;
         this.triggerHaptic('light');
         if (dx < 0) {
           animateTrackEntry('slide-from-right');
-          this.playNext();
+          setTimeout(() => this.playNext(), 0);
         } else {
-          animateTrackEntry('slide-from-left');
-          this.playPrevious();
+          if ((Number(this.audio?.currentTime) || 0) <= 3 && this.currentIndex > 0) {
+            animateTrackEntry('slide-from-left');
+          }
+          setTimeout(() => this.playPrevious(), 0);
         }
       }
     };
@@ -1030,11 +1096,47 @@ class MusicPlayer {
     const artistParam = encodeURIComponent(track.artist || '');
     const currentSession = ++this.currentPlaySession;
 
-    try {
-      this.playPauseBtn.disabled = true;
-      this.audio.pause();
+    this.isLoadingTrack = true;
+    this.pausedByUserDuringLoad = false;
 
-      const resp = await fetch(`/api/stream/${encodeURIComponent(videoId)}?title=${titleParam}&artist=${artistParam}`);
+    try {
+      if (this.nativeAudio) {
+        this.nativeAudio.stop();
+      } else {
+        try { this.audio.pause(); } catch (_) {}
+      }
+      if (this.htmlAudio && this.htmlAudio !== this.audio) {
+        try { this.htmlAudio.pause(); } catch (_) {}
+      }
+      this.isPlaying = false;
+      this.updatePlayState();
+
+      const streamUrl = `/api/stream/${encodeURIComponent(videoId)}?title=${titleParam}&artist=${artistParam}`;
+      const resp = await new Promise((resolve, reject) => {
+        let done = false;
+        const timer = setTimeout(() => {
+          if (!done) {
+            done = true;
+            reject(new Error('Stream resolution timed out'));
+          }
+        }, 15000);
+        fetch(streamUrl).then(
+          (r) => {
+            if (!done) {
+              done = true;
+              clearTimeout(timer);
+              resolve(r);
+            }
+          },
+          (err) => {
+            if (!done) {
+              done = true;
+              clearTimeout(timer);
+              reject(err);
+            }
+          }
+        );
+      });
       if (!resp.ok) throw new Error('Stream resolution failed');
       const data = await resp.json();
 
@@ -1060,33 +1162,38 @@ class MusicPlayer {
           artist: track.artist || data.artist || 'Unknown Artist',
           album: track.album || 'LucaMusic',
           artworkUrl: hiArtwork,
-          autoPlay: true
+          autoPlay: !this.pausedByUserDuringLoad
         });
+        if (currentSession !== this.currentPlaySession) return;
         this.nativeAudio.setEqualizer(this.equalizerGains);
         this.applyPlaybackRate();
       } else {
         this.audio.src = data.stream_url;
         this.audio.load();
 
-        try {
-          const playPromise = this.audio.play();
-          if (playPromise !== undefined) {
-            await playPromise;
-          }
-        } catch (primaryErr) {
-          if (primaryErr?.name === 'AbortError' || currentSession !== this.currentPlaySession) {
-            throw primaryErr;
-          }
-          if (data.hls_url && data.hls_url !== data.stream_url) {
-            console.warn('Primary MP4 audio failed, retrying native iOS HLS:', primaryErr);
-            this.audio.src = data.hls_url;
-            this.audio.load();
-            const hlsPromise = this.audio.play();
-            if (hlsPromise !== undefined) {
-              await hlsPromise;
+        if (!this.pausedByUserDuringLoad) {
+          try {
+            const playPromise = this.audio.play();
+            if (playPromise !== undefined) {
+              await playPromise;
             }
-          } else {
-            throw primaryErr;
+          } catch (primaryErr) {
+            if (primaryErr?.name === 'AbortError' || currentSession !== this.currentPlaySession) {
+              throw primaryErr;
+            }
+            if (data.hls_url && data.hls_url !== data.stream_url) {
+              console.warn('Primary MP4 audio failed, retrying native iOS HLS:', primaryErr);
+              this.audio.src = data.hls_url;
+              this.audio.load();
+              if (!this.pausedByUserDuringLoad) {
+                const hlsPromise = this.audio.play();
+                if (hlsPromise !== undefined) {
+                  await hlsPromise;
+                }
+              }
+            } else {
+              throw primaryErr;
+            }
           }
         }
       }
@@ -1095,7 +1202,7 @@ class MusicPlayer {
       this.consecutiveFailures = 0;
       this.updateMediaSessionMetadata();
     } catch (err) {
-      if (err.name === 'AbortError' || currentSession !== this.currentPlaySession) {
+      if (err?.name === 'AbortError' || currentSession !== this.currentPlaySession) {
         return;
       }
 
@@ -1114,7 +1221,9 @@ class MusicPlayer {
         this.consecutiveFailures = 0;
       }
     } finally {
-      this.playPauseBtn.disabled = false;
+      if (currentSession === this.currentPlaySession) {
+        this.isLoadingTrack = false;
+      }
     }
   }
 
@@ -1131,12 +1240,36 @@ class MusicPlayer {
       this.playTrack(this.queue[0]);
       return;
     }
-    if (this.audio.paused) {
+    if (this.isLoadingTrack) {
+      this.pausedByUserDuringLoad = !this.pausedByUserDuringLoad;
+      if (this.pausedByUserDuringLoad) {
+        this.audio.pause();
+        if (this.htmlAudio && this.htmlAudio !== this.audio) {
+          try { this.htmlAudio.pause(); } catch (_) {}
+        }
+        this.isPlaying = false;
+        this.updatePlayState();
+      } else {
+        this.audio.play().catch(() => {});
+      }
+      return;
+    }
+    const shouldPause = Boolean(this.isPlaying || !this.audio.paused);
+    if (shouldPause) {
+      this.isPlaying = false;
+      this.updatePlayState();
+      this.audio.pause();
+      if (this.htmlAudio && this.htmlAudio !== this.audio) {
+        try { this.htmlAudio.pause(); } catch (_) {}
+      }
+    } else {
+      if (this.currentTrack && !this.audio.src) {
+        this.playTrack(this.currentTrack);
+        return;
+      }
       this.audio.play().catch(e => {
         if (e.name !== 'AbortError') console.warn(e);
       });
-    } else {
-      this.audio.pause();
     }
   }
 

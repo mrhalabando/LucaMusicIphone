@@ -7,11 +7,92 @@ import Accelerate
 import os.lock
 import Capacitor
 
-/// Audio-thread-safe 3-band biquad EQ + real-time vDSP FFT analyzer context.
-final class LucaEQContext {
-    var targetBass: Float = 0.0
-    var targetMid: Float = 0.0
-    var targetTreble: Float = 0.0
+/// Cross-thread shared state using heap-allocated storage for ARM64 safety.
+final class LucaEQSharedState {
+    private let eqGains: UnsafeMutablePointer<Float>
+    private let latestSpectrum: UnsafeMutablePointer<Float>
+    private let activeGeneration: UnsafeMutablePointer<Int32>
+    private let spectrumLock: UnsafeMutablePointer<os_unfair_lock_s>
+    private let binCount = 16
+
+    init() {
+        eqGains = UnsafeMutablePointer<Float>.allocate(capacity: 3)
+        eqGains.initialize(repeating: 0, count: 3)
+
+        latestSpectrum = UnsafeMutablePointer<Float>.allocate(capacity: binCount)
+        latestSpectrum.initialize(repeating: 0, count: binCount)
+
+        activeGeneration = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
+        activeGeneration.initialize(to: 0)
+
+        spectrumLock = UnsafeMutablePointer<os_unfair_lock_s>.allocate(capacity: 1)
+        spectrumLock.initialize(to: os_unfair_lock_s())
+    }
+
+    deinit {
+        eqGains.deinitialize(count: 3)
+        eqGains.deallocate()
+        latestSpectrum.deinitialize(count: binCount)
+        latestSpectrum.deallocate()
+        activeGeneration.deinitialize(count: 1)
+        activeGeneration.deallocate()
+        spectrumLock.deinitialize(count: 1)
+        spectrumLock.deallocate()
+    }
+
+    func setGains(bass: Float, mid: Float, treble: Float) {
+        eqGains[0] = max(-12.0, min(12.0, bass))
+        eqGains[1] = max(-12.0, min(12.0, mid))
+        eqGains[2] = max(-12.0, min(12.0, treble))
+    }
+
+    @inline(__always)
+    func getGains() -> (Float, Float, Float) {
+        return (eqGains[0], eqGains[1], eqGains[2])
+    }
+
+    func setActiveGeneration(_ gen: Int32) {
+        activeGeneration.pointee = gen
+    }
+
+    @inline(__always)
+    func isGenerationActive(_ gen: Int32) -> Bool {
+        return activeGeneration.pointee == gen
+    }
+
+    func publishSpectrum(from ptr: UnsafePointer<Float>, generation: Int32) {
+        guard isGenerationActive(generation) else { return }
+        if os_unfair_lock_trylock(spectrumLock) {
+            for i in 0..<binCount {
+                latestSpectrum[i] = ptr[i]
+            }
+            os_unfair_lock_unlock(spectrumLock)
+        }
+    }
+
+    func clearSpectrum() {
+        os_unfair_lock_lock(spectrumLock)
+        for i in 0..<binCount {
+            latestSpectrum[i] = 0
+        }
+        os_unfair_lock_unlock(spectrumLock)
+    }
+
+    func readSpectrum() -> [Float] {
+        var out = [Float](repeating: 0, count: binCount)
+        os_unfair_lock_lock(spectrumLock)
+        for i in 0..<binCount {
+            out[i] = latestSpectrum[i]
+        }
+        os_unfair_lock_unlock(spectrumLock)
+        return out
+    }
+}
+
+/// Per-item isolated DSP + vDSP FFT context owned exclusively by one MTAudioProcessingTap.
+final class LucaTapDSP {
+    private let shared: LucaEQSharedState
+    private let generation: Int32
 
     private var appliedBass: Float = 999.0
     private var appliedMid: Float = 999.0
@@ -42,11 +123,12 @@ final class LucaEQContext {
     private let realBuf: UnsafeMutablePointer<Float>
     private let imagBuf: UnsafeMutablePointer<Float>
     private let mags: UnsafeMutablePointer<Float>
-    private let latestSpectrum: UnsafeMutablePointer<Float>
     private let smoothedSpectrum: UnsafeMutablePointer<Float>
-    private var spectrumLock = os_unfair_lock_s()
 
-    init() {
+    init(shared: LucaEQSharedState, generation: Int32) {
+        self.shared = shared
+        self.generation = generation
+
         monoIn = UnsafeMutablePointer<Float>.allocate(capacity: fftSize)
         monoIn.initialize(repeating: 0, count: fftSize)
 
@@ -63,9 +145,6 @@ final class LucaEQContext {
         mags = UnsafeMutablePointer<Float>.allocate(capacity: halfFFT)
         mags.initialize(repeating: 0, count: halfFFT)
 
-        latestSpectrum = UnsafeMutablePointer<Float>.allocate(capacity: binCount)
-        latestSpectrum.initialize(repeating: 0, count: binCount)
-
         smoothedSpectrum = UnsafeMutablePointer<Float>.allocate(capacity: binCount)
         smoothedSpectrum.initialize(repeating: 0, count: binCount)
 
@@ -77,47 +156,37 @@ final class LucaEQContext {
         if let setup = fftSetup {
             vDSP_destroy_fftsetup(setup)
         }
+        monoIn.deinitialize(count: fftSize)
         monoIn.deallocate()
+        hannWindow.deinitialize(count: fftSize)
         hannWindow.deallocate()
+        realBuf.deinitialize(count: halfFFT)
         realBuf.deallocate()
+        imagBuf.deinitialize(count: halfFFT)
         imagBuf.deallocate()
+        mags.deinitialize(count: halfFFT)
         mags.deallocate()
-        latestSpectrum.deallocate()
+        smoothedSpectrum.deinitialize(count: binCount)
         smoothedSpectrum.deallocate()
     }
 
     func configure(sampleRate: Float) {
         self.sampleRate = sampleRate > 8000 ? sampleRate : 44100.0
-        resetStates()
+        resetLocalStates()
         recalcIfNeeded(force: true)
     }
 
-    func resetStates() {
+    func resetLocalStates() {
         bassZ1 = (0, 0); bassZ2 = (0, 0)
         midZ1 = (0, 0); midZ2 = (0, 0)
         trebleZ1 = (0, 0); trebleZ2 = (0, 0)
         for i in 0..<binCount {
             smoothedSpectrum[i] = 0
         }
-        if os_unfair_lock_trylock(&spectrumLock) {
-            for i in 0..<binCount {
-                latestSpectrum[i] = 0
-            }
-            os_unfair_lock_unlock(&spectrumLock)
-        }
-    }
-
-    func readSpectrum() -> [Float] {
-        var out = [Float](repeating: 0, count: binCount)
-        os_unfair_lock_lock(&spectrumLock)
-        for i in 0..<binCount {
-            out[i] = latestSpectrum[i]
-        }
-        os_unfair_lock_unlock(&spectrumLock)
-        return out
     }
 
     private func recalcIfNeeded(force: Bool = false) {
+        let (targetBass, targetMid, targetTreble) = shared.getGains()
         let b = max(-12.0, min(12.0, targetBass))
         let m = max(-12.0, min(12.0, targetMid))
         let t = max(-12.0, min(12.0, targetTreble))
@@ -208,6 +277,7 @@ final class LucaEQContext {
     }
 
     func process(bufferList: UnsafeMutablePointer<AudioBufferList>, frameCount: Int) {
+        guard shared.isGenerationActive(generation) else { return }
         if frameCount <= 0 { return }
         recalcIfNeeded(force: false)
 
@@ -318,12 +388,7 @@ final class LucaEQContext {
             smoothedSpectrum[band] = smoothedSpectrum[band] * 0.62 + normalized * 0.38
         }
 
-        if os_unfair_lock_trylock(&spectrumLock) {
-            for i in 0..<binCount {
-                latestSpectrum[i] = smoothedSpectrum[i]
-            }
-            os_unfair_lock_unlock(&spectrumLock)
-        }
+        shared.publishSpectrum(from: smoothedSpectrum, generation: generation)
     }
 }
 
@@ -335,14 +400,14 @@ private func lucaTapInit(
     tapStorageOut: UnsafeMutablePointer<UnsafeMutableRawPointer?>
 ) {
     guard let info = clientInfo else { return }
-    _ = Unmanaged<LucaEQContext>.fromOpaque(info).retain()
+    _ = Unmanaged<LucaTapDSP>.fromOpaque(info).retain()
     tapStorageOut.pointee = info
 }
 
 private func lucaTapFinalize(tap: MTAudioProcessingTap) {
     let storage: UnsafeMutableRawPointer? = MTAudioProcessingTapGetStorage(tap)
     guard let ptr = storage else { return }
-    Unmanaged<LucaEQContext>.fromOpaque(ptr).release()
+    Unmanaged<LucaTapDSP>.fromOpaque(ptr).release()
 }
 
 private func lucaTapPrepare(
@@ -352,7 +417,7 @@ private func lucaTapPrepare(
 ) {
     let storage: UnsafeMutableRawPointer? = MTAudioProcessingTapGetStorage(tap)
     guard let ptr = storage else { return }
-    let ctx = Unmanaged<LucaEQContext>.fromOpaque(ptr).takeUnretainedValue()
+    let ctx = Unmanaged<LucaTapDSP>.fromOpaque(ptr).takeUnretainedValue()
     let asbd = processingFormat.pointee
     ctx.configure(sampleRate: Float(asbd.mSampleRate))
 }
@@ -360,8 +425,8 @@ private func lucaTapPrepare(
 private func lucaTapUnprepare(tap: MTAudioProcessingTap) {
     let storage: UnsafeMutableRawPointer? = MTAudioProcessingTapGetStorage(tap)
     guard let ptr = storage else { return }
-    let ctx = Unmanaged<LucaEQContext>.fromOpaque(ptr).takeUnretainedValue()
-    ctx.resetStates()
+    let ctx = Unmanaged<LucaTapDSP>.fromOpaque(ptr).takeUnretainedValue()
+    ctx.resetLocalStates()
 }
 
 private func lucaTapProcess(
@@ -386,7 +451,7 @@ private func lucaTapProcess(
     }
     let storage: UnsafeMutableRawPointer? = MTAudioProcessingTapGetStorage(tap)
     guard let ptr = storage else { return }
-    let ctx = Unmanaged<LucaEQContext>.fromOpaque(ptr).takeUnretainedValue()
+    let ctx = Unmanaged<LucaTapDSP>.fromOpaque(ptr).takeUnretainedValue()
     ctx.process(bufferList: bufferListInOut, frameCount: Int(numberFramesOut.pointee))
 }
 
@@ -400,17 +465,19 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "loadTrack", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "play", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "pause", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "stop", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "seek", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setRate", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setEqualizer", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setVolume", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "setVisualizerActive", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "getState", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "haptic", returnType: CAPPluginReturnPromise)
     ]
 
     private var player: AVPlayer?
     private var currentItem: AVPlayerItem?
-    private let eqContext = LucaEQContext()
+    private let eqShared = LucaEQSharedState()
 
     private var expectedDuration: Double = 0.0
     private var playbackRate: Float = 1.0
@@ -420,6 +487,9 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
     private var endedEmittedForItem: Bool = false
     private var autoPlayPending: Bool = true
     private var loadGeneration: Int = 0
+    private var launchedGeneration: Int = -1
+    private var visualizerActive: Bool = false
+    private var lastNowPlayingPushAt: TimeInterval = 0
     private var suppressHardwareVolumeEventUntil: TimeInterval = 0
 
     private var timeObserverToken: Any?
@@ -427,8 +497,14 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
     private var rateObservation: NSKeyValueObservation?
     private var volumeObservation: NSKeyValueObservation?
     private var endObserver: NSObjectProtocol?
+    private var failObserver: NSObjectProtocol?
+    private var interruptionObserver: NSObjectProtocol?
     private var spectrumTimer: Timer?
     private var hiddenVolumeView: MPVolumeView?
+
+    private var lightImpactGen: UIImpactFeedbackGenerator?
+    private var mediumImpactGen: UIImpactFeedbackGenerator?
+    private var selectionGen: UISelectionFeedbackGenerator?
 
     private var nowPlayingTitle: String = "LucaMusic"
     private var nowPlayingArtist: String = ""
@@ -439,14 +515,35 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
     override public func load() {
         configureAudioSession()
         setupRemoteCommands()
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] note in
+            guard let self = self,
+                  let info = note.userInfo,
+                  let typeRaw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else {
+                return
+            }
+            if type == .began {
+                self.autoPlayPending = false
+                self.player?.pause()
+                self.player?.rate = 0.0
+                self.emitPlayState()
+            }
+        }
         DispatchQueue.main.async { [weak self] in
             self?.setupVolumeBridge()
         }
     }
 
     deinit {
-        cleanupObserversAndTimers()
+        teardownPlayer()
         volumeObservation?.invalidate()
+        if let intObs = interruptionObserver {
+            NotificationCenter.default.removeObserver(intObs)
+        }
     }
 
     private func configureAudioSession() {
@@ -508,6 +605,7 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
 
             cmd.playCommand.addTarget { [weak self] _ in
                 guard let self = self else { return .commandFailed }
+                self.autoPlayPending = true
                 self.configureAudioSession()
                 self.player?.playImmediately(atRate: self.playbackRate)
                 self.emitPlayState()
@@ -515,15 +613,20 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             }
             cmd.pauseCommand.addTarget { [weak self] _ in
                 guard let self = self else { return .commandFailed }
+                self.autoPlayPending = false
                 self.player?.pause()
+                self.player?.rate = 0.0
                 self.emitPlayState()
                 return .success
             }
             cmd.togglePlayPauseCommand.addTarget { [weak self] _ in
                 guard let self = self else { return .commandFailed }
                 if let p = self.player, p.timeControlStatus != .paused || p.rate > 0 {
+                    self.autoPlayPending = false
                     p.pause()
+                    p.rate = 0.0
                 } else {
+                    self.autoPlayPending = true
                     self.configureAudioSession()
                     self.player?.playImmediately(atRate: self.playbackRate)
                 }
@@ -549,7 +652,7 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
-    private func cleanupObserversAndTimers() {
+    private func teardownPlayer() {
         spectrumTimer?.invalidate()
         spectrumTimer = nil
 
@@ -567,8 +670,31 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             NotificationCenter.default.removeObserver(endObs)
             endObserver = nil
         }
+        if let failObs = failObserver {
+            NotificationCenter.default.removeObserver(failObs)
+            failObserver = nil
+        }
 
-        currentItem?.audioMix = nil
+        let oldPlayer = player
+        let oldItem = currentItem
+        player = nil
+        currentItem = nil
+
+        if let p = oldPlayer {
+            p.pause()
+            p.rate = 0.0
+            p.isMuted = true
+            p.volume = 0.0
+            p.replaceCurrentItem(with: nil)
+        }
+
+        // Detach audioMix strictly AFTER replaceCurrentItem(with: nil) so CoreMedia never wedges on live render
+        if let item = oldItem {
+            item.cancelPendingSeeks()
+            item.audioMix = nil
+        }
+
+        eqShared.clearSpectrum()
     }
 
     private func effectiveDuration() -> Double {
@@ -593,6 +719,7 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     private func updateNowPlayingInfo() {
+        lastNowPlayingPushAt = Date().timeIntervalSince1970
         let dur = effectiveDuration()
         let rawCur = player?.currentTime().seconds ?? 0.0
         let cur = min(max(0.0, rawCur.isFinite ? rawCur : 0.0), dur > 0 ? dur : max(0.0, rawCur))
@@ -654,24 +781,25 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
-    private func attachAudioTap(asset: AVURLAsset, generation: Int) {
-        Task { [weak self] in
-            guard let audioTrack = try? await asset.loadTracks(withMediaType: .audio).first else {
-                return
-            }
-            await MainActor.run {
-                guard let self = self, self.loadGeneration == generation, let item = self.currentItem else { return }
+    private func beginPlayback(asset: AVURLAsset, audioTrack: AVAssetTrack?, generation: Int) {
+        guard loadGeneration == generation, launchedGeneration != generation else { return }
+        launchedGeneration = generation
 
+        let item = AVPlayerItem(asset: asset)
+        item.audioTimePitchAlgorithm = .varispeed
+
+        if let track = audioTrack {
+            let tapDsp = LucaTapDSP(shared: eqShared, generation: Int32(generation))
+            let mixBuilt = withExtendedLifetime(tapDsp) { () -> AVMutableAudioMix? in
                 var callbacks = MTAudioProcessingTapCallbacks(
                     version: kMTAudioProcessingTapCallbacksVersion_0,
-                    clientInfo: Unmanaged.passUnretained(self.eqContext).toOpaque(),
+                    clientInfo: Unmanaged.passUnretained(tapDsp).toOpaque(),
                     init: lucaTapInit,
                     finalize: lucaTapFinalize,
                     prepare: lucaTapPrepare,
                     unprepare: lucaTapUnprepare,
                     process: lucaTapProcess
                 )
-
                 var tap: MTAudioProcessingTap?
                 let err = MTAudioProcessingTapCreate(
                     kCFAllocatorDefault,
@@ -679,42 +807,23 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
                     kMTAudioProcessingTapCreationFlag_PostEffects,
                     &tap
                 )
-                guard err == noErr, let createdTap = tap else { return }
-
-                let params = AVMutableAudioMixInputParameters(track: audioTrack)
+                guard err == noErr, let createdTap = tap else { return nil }
+                let params = AVMutableAudioMixInputParameters(track: track)
                 params.audioTapProcessor = createdTap
-
                 let mix = AVMutableAudioMix()
                 mix.inputParameters = [params]
+                return mix
+            }
+            if let mix = mixBuilt {
                 item.audioMix = mix
             }
         }
-    }
 
-    private func startAsset(_ url: URL, attachTap: Bool, generation: Int) {
-        cleanupObserversAndTimers()
-        endedEmittedForItem = false
-        eqContext.resetStates()
-
-        let headers: [String: String] = [
-            "User-Agent": "AppleCoreMedia/1.0.0.24A5264n (iPhone; U; CPU OS 27_3 like Mac OS X; en_us)"
-        ]
-        let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
-        let item = AVPlayerItem(asset: asset)
-        item.audioTimePitchAlgorithm = .varispeed
+        // Assign audioMix BEFORE creating a brand-new AVPlayer so CoreMedia never hot-swaps mid-play
+        let p = AVPlayer(playerItem: item)
+        p.automaticallyWaitsToMinimizeStalling = true
         currentItem = item
-
-        if attachTap {
-            attachAudioTap(asset: asset, generation: generation)
-        }
-
-        if let p = player {
-            p.replaceCurrentItem(with: item)
-        } else {
-            let p = AVPlayer(playerItem: item)
-            p.automaticallyWaitsToMinimizeStalling = true
-            player = p
-        }
+        player = p
 
         applyVolumeToPlayer(updateHardware: false)
 
@@ -727,13 +836,14 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
                     self.notifyListeners("loadedmetadata", data: ["duration": dur])
                     self.updateNowPlayingInfo()
                     if self.autoPlayPending {
+                        self.configureAudioSession()
                         self.player?.playImmediately(atRate: self.playbackRate)
                         self.emitPlayState()
                     }
                 case .failed:
                     if !self.didTryHlsFallback, !self.hlsFallbackUrl.isEmpty, let hls = URL(string: self.hlsFallbackUrl) {
                         self.didTryHlsFallback = true
-                        // On HLS streams, AVAudioTap is optional; play directly if MP4 failed
+                        self.launchedGeneration = -1
                         self.startAsset(hls, attachTap: false, generation: generation)
                         return
                     }
@@ -745,7 +855,7 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             }
         }
 
-        rateObservation = player?.observe(\.timeControlStatus, options: [.new, .old]) { [weak self] _, _ in
+        rateObservation = p.observe(\.timeControlStatus, options: [.new, .old]) { [weak self] _, _ in
             DispatchQueue.main.async {
                 guard let self = self, self.loadGeneration == generation else { return }
                 self.emitPlayState()
@@ -762,8 +872,24 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             self.notifyListeners("ended", data: [:])
         }
 
-        let interval = CMTime(seconds: 0.1, preferredTimescale: 600)
-        timeObserverToken = player?.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] cmTime in
+        failObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] note in
+            guard let self = self, self.loadGeneration == generation else { return }
+            if !self.didTryHlsFallback, !self.hlsFallbackUrl.isEmpty, let hls = URL(string: self.hlsFallbackUrl) {
+                self.didTryHlsFallback = true
+                self.launchedGeneration = -1
+                self.startAsset(hls, attachTap: false, generation: generation)
+                return
+            }
+            let errObj = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError
+            self.notifyListeners("error", data: ["message": errObj?.localizedDescription ?? "Playback stalled"])
+        }
+
+        let interval = CMTime(seconds: 0.2, preferredTimescale: 600)
+        timeObserverToken = p.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] cmTime in
             guard let self = self, self.loadGeneration == generation else { return }
             let rawCur = cmTime.seconds
             let cur = rawCur.isFinite ? max(0.0, rawCur) : 0.0
@@ -776,6 +902,7 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
                 if cur >= self.expectedDuration - 0.15 {
                     self.endedEmittedForItem = true
                     self.player?.pause()
+                    self.player?.rate = 0.0
                     self.notifyListeners("ended", data: [:])
                     return
                 }
@@ -788,21 +915,54 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
                 "isPlaying": playing,
                 "rate": Double(self.playbackRate)
             ])
-            self.updateNowPlayingInfo()
+            let now = Date().timeIntervalSince1970
+            if now - self.lastNowPlayingPushAt >= 1.0 {
+                self.updateNowPlayingInfo()
+            }
         }
 
-        spectrumTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+        spectrumTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 24.0, repeats: true) { [weak self] _ in
             guard let self = self, self.loadGeneration == generation else { return }
-            guard self.isCurrentlyPlaying(), UIApplication.shared.applicationState == .active else { return }
-            let bins = self.eqContext.readSpectrum().map { Double($0) }
+            guard self.visualizerActive, self.isCurrentlyPlaying(), UIApplication.shared.applicationState == .active else { return }
+            let bins = self.eqShared.readSpectrum().map { Double($0) }
             self.notifyListeners("spectrum", data: ["bins": bins])
         }
 
         if autoPlayPending {
             configureAudioSession()
-            player?.playImmediately(atRate: playbackRate)
+            p.playImmediately(atRate: playbackRate)
+            emitPlayState()
         }
         updateNowPlayingInfo()
+    }
+
+    private func startAsset(_ url: URL, attachTap: Bool, generation: Int) {
+        teardownPlayer()
+        endedEmittedForItem = false
+        eqShared.setActiveGeneration(Int32(generation))
+
+        let headers: [String: String] = [
+            "User-Agent": "AppleCoreMedia/1.0.0.24A5264n (iPhone; U; CPU OS 27_3 like Mac OS X; en_us)"
+        ]
+        let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+
+        if !attachTap {
+            beginPlayback(asset: asset, audioTrack: nil, generation: generation)
+            return
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+            guard let self = self, self.loadGeneration == generation, self.launchedGeneration != generation else { return }
+            self.beginPlayback(asset: asset, audioTrack: nil, generation: generation)
+        }
+
+        Task { [weak self] in
+            let track = try? await asset.loadTracks(withMediaType: .audio).first
+            DispatchQueue.main.async {
+                guard let self = self, self.loadGeneration == generation else { return }
+                self.beginPlayback(asset: asset, audioTrack: track, generation: generation)
+            }
+        }
     }
 
     private func seekInternal(seconds: Double) {
@@ -844,6 +1004,7 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             guard let self = self else { return }
             self.loadGeneration += 1
             let gen = self.loadGeneration
+            self.launchedGeneration = -1
             self.expectedDuration = dur > 0 ? dur : 0.0
             self.hlsFallbackUrl = hls
             self.didTryHlsFallback = false
@@ -877,7 +1038,34 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             guard let self = self else { return }
             self.autoPlayPending = false
             self.player?.pause()
+            self.player?.rate = 0.0
             self.emitPlayState()
+            call.resolve(["ok": true])
+        }
+    }
+
+    @objc func stop(_ call: CAPPluginCall) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.loadGeneration += 1
+            self.launchedGeneration = -1
+            self.eqShared.setActiveGeneration(Int32(self.loadGeneration))
+            self.autoPlayPending = false
+            self.teardownPlayer()
+            self.notifyListeners("pause", data: [:])
+            self.updateNowPlayingInfo()
+            call.resolve(["ok": true])
+        }
+    }
+
+    @objc func setVisualizerActive(_ call: CAPPluginCall) {
+        let active = call.getBool("active") ?? false
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.visualizerActive = active
+            if !active {
+                self.eqShared.clearSpectrum()
+            }
             call.resolve(["ok": true])
         }
     }
@@ -910,9 +1098,7 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         let bass = Float(call.getDouble("bass") ?? 0.0)
         let mid = Float(call.getDouble("mid") ?? 0.0)
         let treble = Float(call.getDouble("treble") ?? 0.0)
-        eqContext.targetBass = max(-12.0, min(12.0, bass))
-        eqContext.targetMid = max(-12.0, min(12.0, mid))
-        eqContext.targetTreble = max(-12.0, min(12.0, treble))
+        eqShared.setGains(bass: bass, mid: mid, treble: treble)
         call.resolve(["ok": true])
     }
 
@@ -945,19 +1131,26 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
 
     @objc func haptic(_ call: CAPPluginCall) {
         let style = call.getString("style") ?? "light"
-        DispatchQueue.main.async {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
             if style == "selection" {
-                let gen = UISelectionFeedbackGenerator()
-                gen.prepare()
-                gen.selectionChanged()
+                if self.selectionGen == nil {
+                    self.selectionGen = UISelectionFeedbackGenerator()
+                }
+                self.selectionGen?.prepare()
+                self.selectionGen?.selectionChanged()
             } else if style == "medium" {
-                let gen = UIImpactFeedbackGenerator(style: .medium)
-                gen.prepare()
-                gen.impactOccurred()
+                if self.mediumImpactGen == nil {
+                    self.mediumImpactGen = UIImpactFeedbackGenerator(style: .medium)
+                }
+                self.mediumImpactGen?.prepare()
+                self.mediumImpactGen?.impactOccurred()
             } else {
-                let gen = UIImpactFeedbackGenerator(style: .light)
-                gen.prepare()
-                gen.impactOccurred()
+                if self.lightImpactGen == nil {
+                    self.lightImpactGen = UIImpactFeedbackGenerator(style: .light)
+                }
+                self.lightImpactGen?.prepare()
+                self.lightImpactGen?.impactOccurred()
             }
             call.resolve(["ok": true])
         }

@@ -96,6 +96,7 @@ class App {
     this.linkLookups = new Map();
 
     this.initElements();
+    this.player.setVisualizerActive(false);
     this.initSmoothScrolling();
     this.bindEvents();
     this.loadInitialData();
@@ -275,12 +276,14 @@ class App {
       const isOpen = !this.queueDrawer.classList.contains('hidden');
       this.queueToggleBtn.classList.toggle('active', isOpen);
       document.getElementById('app')?.classList.toggle('queue-open', isOpen);
+      this.player.setVisualizerActive(isOpen);
     });
 
     document.getElementById('queueCloseBtn')?.addEventListener('click', () => {
       this.queueDrawer?.classList.add('hidden');
       this.queueToggleBtn?.classList.remove('active');
       document.getElementById('app')?.classList.remove('queue-open');
+      this.player.setVisualizerActive(false);
     });
 
     // Import desktop library JSON onto iPhone
@@ -585,6 +588,7 @@ class App {
       this.queueDrawer.classList.add('hidden');
       this.queueToggleBtn?.classList.remove('active');
       document.getElementById('app')?.classList.remove('queue-open');
+      this.player.setVisualizerActive(false);
     }
     if (viewName !== 'lyrics' && viewName !== 'search') {
       this.lastMainView = viewName;
