@@ -1685,6 +1685,15 @@ button svg {
   box-shadow: 0 0 14px rgba(255, 255, 255, 0.96);
 }
 
+.slider-wrapper.volume-boosted .slider-fill {
+  background: #ffffff;
+  box-shadow: 0 0 14px rgba(255, 255, 255, 0.82), 0 0 24px rgba(255, 255, 255, 0.34);
+}
+
+.slider-wrapper.volume-boosted .slider-thumb {
+  box-shadow: 0 0 16px rgba(255, 255, 255, 1);
+}
+
 .seek-tooltip {
   position: absolute;
   top: -26px;

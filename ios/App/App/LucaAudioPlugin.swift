@@ -192,6 +192,15 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
     private let playerNode = AVAudioPlayerNode()
     private let varispeedNode = AVAudioUnitVarispeed()
     private let eqNode = AVAudioUnitEQ(numberOfBands: 3)
+    private let limiterNode = AVAudioUnitEffect(audioComponentDescription: AudioComponentDescription(
+        componentType: kAudioUnitType_Effect,
+        componentSubType: kAudioUnitSubType_PeakLimiter,
+        componentManufacturer: kAudioUnitManufacturer_Apple,
+        componentFlags: 0,
+        componentFlagsMask: 0
+    ))
+    private let volumeBoostThreshold: Float = 0.77 // 100% / 130%
+    private let maxVolumeBoostDb: Float = 6.5      // ~130% clean perceived loudness through AUPeakLimiter
     private let graphFormat = AVAudioFormat(standardFormatWithSampleRate: 44100.0, channels: 2)!
     private var isEngineConfigured = false
     private var isVisualizerTapInstalled = false
@@ -288,6 +297,8 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
 
     override public func load() {
         configureAudioSession()
+        let initialHwVol = max(0.0, min(1.0, AVAudioSession.sharedInstance().outputVolume))
+        currentVolume = initialHwVol * volumeBoostThreshold
         setupPersistentAudioEngine()
         setupRemoteCommands()
 
@@ -369,6 +380,7 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         engine.attach(playerNode)
         engine.attach(varispeedNode)
         engine.attach(eqNode)
+        engine.attach(limiterNode)
 
         if eqNode.bands.count >= 3 {
             let bass = eqNode.bands[0]
@@ -394,13 +406,16 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
 
         varispeedNode.rate = playbackRate
 
-        // Connect Player -> Varispeed -> EQ -> MainMixer using fixed graphFormat;
+        // Connect Player -> Varispeed -> EQ -> PeakLimiter -> MainMixer using fixed graphFormat;
         // MainMixer -> Output remains auto-managed by CoreAudio across 44.1kHz <-> 48kHz hardware route changes.
         engine.connect(playerNode, to: varispeedNode, format: graphFormat)
         engine.connect(varispeedNode, to: eqNode, format: graphFormat)
-        engine.connect(eqNode, to: engine.mainMixerNode, format: graphFormat)
+        engine.connect(eqNode, to: limiterNode, format: graphFormat)
+        engine.connect(limiterNode, to: engine.mainMixerNode, format: graphFormat)
 
         engine.prepare()
+        configureLimiterDefaults()
+        applyVolumeToOutput(updateHardware: false)
     }
 
     private func ensureEngineRunning() {
@@ -432,6 +447,8 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
 
         configureAudioSession()
         ensureEngineRunning()
+        configureLimiterDefaults()
+        applyVolumeToOutput(updateHardware: false)
         if visualizerActive {
             installVisualizerTapIfNeeded()
         }
@@ -446,6 +463,28 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         let maxBoost = max(0.0, max(eqBass, max(eqMid, eqTreble)))
         eqNode.globalGain = -maxBoost * 0.35
+    }
+
+    private func setLimiterParameter(_ paramId: AudioUnitParameterID, value: Float) {
+        if let param = limiterNode.auAudioUnit.parameterTree?.parameter(withAddress: AUParameterAddress(paramId)) {
+            param.setValue(AUValue(value), originator: nil)
+        } else {
+            AudioUnitSetParameter(
+                limiterNode.audioUnit,
+                paramId,
+                kAudioUnitScope_Global,
+                AudioUnitElement(0),
+                AudioUnitParameterValue(value),
+                UInt32(0)
+            )
+        }
+    }
+
+    private func configureLimiterDefaults() {
+        // AUPeakLimiter parameter IDs: 0 = AttackTime (s), 1 = DecayTime (s), 2 = PreGain (dB)
+        setLimiterParameter(AudioUnitParameterID(0), value: 0.007)
+        setLimiterParameter(AudioUnitParameterID(1), value: 0.045)
+        setLimiterParameter(AudioUnitParameterID(2), value: 0.0)
     }
 
     private func installVisualizerTapIfNeeded() {
@@ -479,7 +518,7 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
 
     private func setupVolumeBridge() {
         let session = AVAudioSession.sharedInstance()
-        currentVolume = session.outputVolume
+        currentVolume = max(0.0, min(1.0, session.outputVolume)) * volumeBoostThreshold
         applyVolumeToOutput(updateHardware: false)
 
         if hiddenVolumeView == nil, let hostView = self.bridge?.viewController?.view {
@@ -497,10 +536,14 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
                 return
             }
             DispatchQueue.main.async {
+                if newVol >= 0.985 && self.currentVolume > self.volumeBoostThreshold {
+                    return
+                }
+                let mapped = max(0.0, min(1.0, newVol)) * self.volumeBoostThreshold
                 if self.currentVolume > 0.005 || newVol > 0.06 {
-                    self.currentVolume = newVol
+                    self.currentVolume = mapped
                     self.applyVolumeToOutput(updateHardware: false)
-                    self.notifyListeners("volumeChange", data: ["volume": Double(newVol)])
+                    self.notifyListeners("volumeChange", data: ["volume": Double(mapped)])
                 }
             }
         }
@@ -508,24 +551,43 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
 
     private func applyVolumeToOutput(updateHardware: Bool = true) {
         let v = max(0.0, min(1.0, currentVolume))
+        let threshold = volumeBoostThreshold
+        let quietEdge: Float = 0.14
         let gain: Float
+        let boostDb: Float
+        let targetHw: Float
+
         if v <= 0.005 {
             gain = 0.0
-        } else if v < 0.18 {
+            boostDb = 0.0
+            targetHw = 0.06
+        } else if v < quietEdge {
             // Smooth whisper-quiet bottom curve below the lowest physical iOS volume notch
-            gain = Float(0.06 + (Double(v) / 0.18) * 0.94)
-        } else {
+            gain = Float(0.06 + (Double(v) / Double(quietEdge)) * 0.94)
+            boostDb = 0.0
+            targetHw = max(0.06, min(1.0, v / threshold))
+        } else if v <= threshold {
             gain = 1.0
+            boostDb = 0.0
+            targetHw = max(0.06, min(1.0, v / threshold))
+        } else {
+            // 100%..130% clean preamp loudness boost into AUPeakLimiter
+            let boostFrac = max(0.0, min(1.0, (v - threshold) / max(0.001, 1.0 - threshold)))
+            gain = 1.0
+            boostDb = boostFrac * maxVolumeBoostDb
+            targetHw = 1.0
         }
 
         engine.mainMixerNode.outputVolume = gain
+        if isEngineConfigured {
+            setLimiterParameter(AudioUnitParameterID(2), value: boostDb)
+        }
         if let fp = fallbackPlayer {
             fp.isMuted = gain <= 0.0001
             fp.volume = gain
         }
 
         if updateHardware, let mv = hiddenVolumeView {
-            let targetHw = max(0.06, v)
             for sub in mv.subviews {
                 if let slider = sub as? UISlider {
                     if abs(slider.value - targetHw) >= 0.015 {
@@ -1875,7 +1937,7 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
                 "duration": dur,
                 "isPlaying": self.isPlayingState,
                 "rate": Double(self.playbackRate),
-                "volume": Double(AVAudioSession.sharedInstance().outputVolume)
+                "volume": Double(self.currentVolume)
             ])
         }
     }

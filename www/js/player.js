@@ -669,6 +669,7 @@ class MusicPlayer {
   applyVolumeUIOnly(val, { skipSliderTransform = false } = {}) {
     const clamped = Math.max(0, Math.min(1, Number(val) || 0));
     this.volume = clamped;
+    this.volumeWrapper?.classList.toggle('volume-boosted', clamped > 0.775);
     if (!skipSliderTransform) {
       if (this.volumeSliderCtrl) {
         this.volumeSliderCtrl.sync(clamped);
@@ -941,6 +942,7 @@ class MusicPlayer {
     });
 
     let lastVolIpcAt = 0;
+    let wasBoosted = this.volume > 0.775;
     this.volumeSliderCtrl = this.attachSmoothSlider({
       wrapper: this.volumeWrapper,
       track: this.volumeTrack,
@@ -949,12 +951,18 @@ class MusicPlayer {
       getInitialRatio: () => this.volume,
       canDrag: () => true,
       onDragStart: () => {
+        wasBoosted = this.volume > 0.775;
         this.isChangingVolume = true;
         this.volumeSyncIgnoreUntil = performance.now() + 1200;
         this.triggerHaptic('selection');
       },
       onPreview: (ratio) => {
         this.volumeSyncIgnoreUntil = performance.now() + 1200;
+        const isBoosted = ratio > 0.775;
+        if (isBoosted !== wasBoosted) {
+          wasBoosted = isBoosted;
+          this.triggerHaptic('selection');
+        }
         this.applyVolumeUIOnly(ratio, { skipSliderTransform: true });
         if (this.nativeAudio) {
           const now = performance.now();
@@ -1797,6 +1805,7 @@ class MusicPlayer {
       }
       this.renderSliderTrack(this.volumeTrack, this.volumeFill, this.volumeThumb, 0);
       this.volumeSliderCtrl?.sync(0);
+      this.volumeWrapper?.classList.remove('volume-boosted');
       if (this.volHighIcon) this.volHighIcon.style.display = 'none';
       if (this.volMuteIcon) this.volMuteIcon.style.display = 'block';
       this.isMuted = true;
