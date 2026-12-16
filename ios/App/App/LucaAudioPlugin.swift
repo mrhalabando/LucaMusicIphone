@@ -300,14 +300,14 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         ) { [weak self] note in
             guard let self = self,
                   let info = note.userInfo,
-                  let typeRaw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let typeRaw = info[AVAudioSession.interruptionTypeKey] as? UInt,
                   let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else {
                 return
             }
             if type == .began {
                 self.pauseInternal(emitEvent: true)
             } else if type == .ended {
-                let optRaw = info[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+                let optRaw = info[AVAudioSession.interruptionOptionKey] as? UInt ?? 0
                 let opts = AVAudioSession.InterruptionOptions(rawValue: optRaw)
                 if opts.contains(.shouldResume), self.isPlayingState || self.autoPlayPending {
                     self.playInternal()
@@ -734,7 +734,10 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
 
     private func cacheKey(videoId: String, urlStr: String) -> String {
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_-"))
-        let cleaned = String(videoId.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" })
+        let cleanedChars: [Character] = videoId.unicodeScalars.map { scalar -> Character in
+            return allowed.contains(scalar) ? Character(scalar) : Character("_")
+        }
+        let cleaned = String(cleanedChars)
         if !cleaned.isEmpty && cleaned.count >= 4 {
             return cleaned
         }
@@ -873,91 +876,17 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
                 }
             }
 
-            func fetchChunk(idx: Int) {
-                if isActiveTrack {
-                    guard !self.activeDownloadCancelled, self.loadGeneration == generation else {
-                        try? FileManager.default.removeItem(at: partURL)
-                        completion(.failure(NSError(domain: "LucaAudio", code: -999, userInfo: [NSLocalizedDescriptionKey: "Cancelled"])))
-                        return
-                    }
-                }
-                if idx >= ranges.count {
-                    if self.isCacheValid(at: partURL) {
-                        finishWithSuccess()
-                    } else {
-                        try? FileManager.default.removeItem(at: partURL)
-                        self.fallbackPlainDownload(urlStr: urlStr, partURL: partURL, isActiveTrack: isActiveTrack, key: key, generation: generation) { res in
-                            switch res {
-                            case .success: finishWithSuccess()
-                            case .failure(let err): completion(.failure(err))
-                            }
-                        }
-                    }
-                    return
-                }
-
-                let (startByte, endByte) = ranges[idx]
-                guard let chunkURL = self.makeRangeQueryURL(baseUrlStr: urlStr, start: startByte, end: endByte) else {
-                    try? FileManager.default.removeItem(at: partURL)
-                    completion(.failure(NSError(domain: "LucaAudio", code: -10, userInfo: [NSLocalizedDescriptionKey: "Bad chunk URL"])))
-                    return
-                }
-
-                var req = URLRequest(url: chunkURL)
-                req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
-
-                let task = self.downloadSession.dataTask(with: req) { [weak self] data, response, error in
-                    guard let self = self else { return }
-                    if isActiveTrack {
-                        guard !self.activeDownloadCancelled, self.loadGeneration == generation else {
-                            try? FileManager.default.removeItem(at: partURL)
-                            completion(.failure(NSError(domain: "LucaAudio", code: -999, userInfo: [NSLocalizedDescriptionKey: "Cancelled"])))
-                            return
-                        }
-                    } else {
-                        DispatchQueue.main.async { self.prefetchTasks.removeValue(forKey: key) }
-                    }
-
-                    if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
-                       let data = data, !data.isEmpty, error == nil {
-                        do {
-                            let handle = try FileHandle(forWritingTo: partURL)
-                            handle.seekToEndOfFile()
-                            handle.write(data)
-                            try? handle.close()
-                            fetchChunk(idx: idx + 1)
-                        } catch {
-                            try? FileManager.default.removeItem(at: partURL)
-                            completion(.failure(error))
-                        }
-                    } else {
-                        try? FileManager.default.removeItem(at: partURL)
-                        self.fallbackPlainDownload(urlStr: urlStr, partURL: partURL, isActiveTrack: isActiveTrack, key: key, generation: generation) { res in
-                            switch res {
-                            case .success: finishWithSuccess()
-                            case .failure(let err): completion(.failure(err))
-                            }
-                        }
-                    }
-                }
-
-                if isActiveTrack {
-                    DispatchQueue.main.async {
-                        guard self.loadGeneration == generation, !self.activeDownloadCancelled else {
-                            task.cancel()
-                            return
-                        }
-                        self.activeDownloadTask = task
-                    }
-                } else {
-                    DispatchQueue.main.async {
-                        self.prefetchTasks[key] = task
-                    }
-                }
-                task.resume()
-            }
-
-            fetchChunk(idx: 0)
+            fetchRangeChunk(
+                ranges: ranges,
+                idx: 0,
+                urlStr: urlStr,
+                partURL: partURL,
+                isActiveTrack: isActiveTrack,
+                key: key,
+                generation: generation,
+                finishWithSuccess: finishWithSuccess,
+                completion: completion
+            )
             return
         }
 
@@ -969,6 +898,110 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             case .failure(let err): completion(.failure(err))
             }
         }
+    }
+
+    private func fetchRangeChunk(
+        ranges: [(Int64, Int64)],
+        idx: Int,
+        urlStr: String,
+        partURL: URL,
+        isActiveTrack: Bool,
+        key: String,
+        generation: Int,
+        finishWithSuccess: @escaping () -> Void,
+        completion: @escaping (Result<URL, Error>) -> Void
+    ) {
+        if isActiveTrack {
+            guard !activeDownloadCancelled, loadGeneration == generation else {
+                try? FileManager.default.removeItem(at: partURL)
+                completion(.failure(NSError(domain: "LucaAudio", code: -999, userInfo: [NSLocalizedDescriptionKey: "Cancelled"])))
+                return
+            }
+        }
+        if idx >= ranges.count {
+            if isCacheValid(at: partURL) {
+                finishWithSuccess()
+            } else {
+                try? FileManager.default.removeItem(at: partURL)
+                fallbackPlainDownload(urlStr: urlStr, partURL: partURL, isActiveTrack: isActiveTrack, key: key, generation: generation) { res in
+                    switch res {
+                    case .success: finishWithSuccess()
+                    case .failure(let err): completion(.failure(err))
+                    }
+                }
+            }
+            return
+        }
+
+        let (startByte, endByte) = ranges[idx]
+        guard let chunkURL = makeRangeQueryURL(baseUrlStr: urlStr, start: startByte, end: endByte) else {
+            try? FileManager.default.removeItem(at: partURL)
+            completion(.failure(NSError(domain: "LucaAudio", code: -10, userInfo: [NSLocalizedDescriptionKey: "Bad chunk URL"])))
+            return
+        }
+
+        var req = URLRequest(url: chunkURL)
+        req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
+
+        let task = downloadSession.dataTask(with: req) { [weak self] data, response, error in
+            guard let self = self else { return }
+            if isActiveTrack {
+                guard !self.activeDownloadCancelled, self.loadGeneration == generation else {
+                    try? FileManager.default.removeItem(at: partURL)
+                    completion(.failure(NSError(domain: "LucaAudio", code: -999, userInfo: [NSLocalizedDescriptionKey: "Cancelled"])))
+                    return
+                }
+            } else {
+                DispatchQueue.main.async { self.prefetchTasks.removeValue(forKey: key) }
+            }
+
+            if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+               let data = data, !data.isEmpty, error == nil {
+                do {
+                    let handle = try FileHandle(forWritingTo: partURL)
+                    handle.seekToEndOfFile()
+                    handle.write(data)
+                    try? handle.close()
+                    self.fetchRangeChunk(
+                        ranges: ranges,
+                        idx: idx + 1,
+                        urlStr: urlStr,
+                        partURL: partURL,
+                        isActiveTrack: isActiveTrack,
+                        key: key,
+                        generation: generation,
+                        finishWithSuccess: finishWithSuccess,
+                        completion: completion
+                    )
+                } catch {
+                    try? FileManager.default.removeItem(at: partURL)
+                    completion(.failure(error))
+                }
+            } else {
+                try? FileManager.default.removeItem(at: partURL)
+                self.fallbackPlainDownload(urlStr: urlStr, partURL: partURL, isActiveTrack: isActiveTrack, key: key, generation: generation) { res in
+                    switch res {
+                    case .success: finishWithSuccess()
+                    case .failure(let err): completion(.failure(err))
+                    }
+                }
+            }
+        }
+
+        if isActiveTrack {
+            DispatchQueue.main.async {
+                guard self.loadGeneration == generation, !self.activeDownloadCancelled else {
+                    task.cancel()
+                    return
+                }
+                self.activeDownloadTask = task
+            }
+        } else {
+            DispatchQueue.main.async {
+                self.prefetchTasks[key] = task
+            }
+        }
+        task.resume()
     }
 
     private func fallbackPlainDownload(
@@ -1052,11 +1085,12 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             if #available(iOS 16.0, *) {
                 durTime = try? await asset.load(.duration)
             } else {
-                durTime = await withCheckedContinuation { cont in
+                let loadedDur: CMTime = await withCheckedContinuation { (cont: CheckedContinuation<CMTime, Never>) in
                     asset.loadValuesAsynchronously(forKeys: ["duration"]) {
                         cont.resume(returning: asset.duration)
                     }
                 }
+                durTime = loadedDur
             }
             DispatchQueue.main.async {
                 guard self.loadGeneration == generation else { return }
@@ -1131,13 +1165,13 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             readerReachedEOF = false
         }
 
-        let tokenSnapshot: Int = decodeQueue.sync {
+        let tokenSnapshot = decodeQueue.sync { () -> Int in
             let myToken = playbackToken
             do {
                 let reader = try AVAssetReader(asset: asset)
                 if clampedStart > 0.005 {
                     let startCM = CMTime(seconds: clampedStart, preferredTimescale: 600)
-                    reader.timeRange = CMTimeRange(start: startCM, duration: .positiveInfinity)
+                    reader.timeRange = CMTimeRange(start: startCM, duration: CMTime.positiveInfinity)
                 }
                 let outputSettings: [String: Any] = [
                     AVFormatIDKey: kAudioFormatLinearPCM,

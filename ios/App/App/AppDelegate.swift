@@ -33,7 +33,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 }
 
 class LucaBridgeViewController: CAPBridgeViewController {
-    override open func webViewConfiguration(for instanceConfiguration: InstanceConfiguration) -> WKWebViewConfiguration {
+    override func webViewConfiguration(for instanceConfiguration: InstanceConfiguration) -> WKWebViewConfiguration {
         let config = super.webViewConfiguration(for: instanceConfiguration)
         config.allowsInlineMediaPlayback = true
         config.allowsPictureInPictureMediaPlayback = false
