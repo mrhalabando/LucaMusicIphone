@@ -32,6 +32,14 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 }
 
 class LucaBridgeViewController: CAPBridgeViewController {
+    override open func viewDidLoad() {
+        super.viewDidLoad()
+        webView?.isOpaque = false
+        webView?.backgroundColor = .clear
+        webView?.scrollView.decelerationRate = .normal
+        webView?.scrollView.bounces = true
+    }
+
     override open func capacitorDidLoad() {
         super.capacitorDidLoad()
         bridge?.registerPluginInstance(LucaAudioPlugin())

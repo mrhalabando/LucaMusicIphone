@@ -186,6 +186,10 @@ class NativeAudioProxy {
     return this._invoke('getState', {});
   }
 
+  haptic(style = 'light') {
+    return this._invoke('haptic', { style }).catch(() => {});
+  }
+
   play() {
     this._paused = false;
     this._lastSyncAt = performance.now();
@@ -238,6 +242,7 @@ class MusicPlayer {
     this.initElements();
     this.bindEvents();
     this.setupSliders();
+    this.initMiniplayerSwipe();
     if (this.nativeAudio) {
       this.syncInitialHardwareVolume();
     } else {
@@ -707,6 +712,171 @@ class MusicPlayer {
 
       window.addEventListener('pointerup', finishVol);
     }
+  }
+
+  triggerHaptic(style = 'light') {
+    this.nativeAudio?.haptic(style);
+  }
+
+  initMiniplayerSwipe() {
+    const playerBar = document.querySelector('.player-bar');
+    const trackInfo = playerBar?.querySelector('.player-track-info');
+    if (!playerBar) return;
+
+    let startX = 0;
+    let startY = 0;
+    let lastX = 0;
+    let lastTime = 0;
+    let vx = 0;
+    let intent = 'idle'; // 'idle' | 'pending' | 'swipe' | 'cancel'
+    let startedOnButton = false;
+    let deadzone = 18;
+    let crossedThreshold = false;
+    let suppressClickUntil = 0;
+    let snapResetTimer = null;
+
+    const EXCLUDED_SELECTORS = '#seekWrapper, #seekTrack, .seekbar-container, #volumeWrapper, #volumeTrack, .volume-container, .speed-popup, .tuner-popup, input';
+
+    // Suppress ghost click ONLY when a deliberate swipe gesture actually engaged
+    playerBar.addEventListener('click', (e) => {
+      if (performance.now() < suppressClickUntil) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    }, true);
+
+    const resetBarSpring = () => {
+      playerBar.classList.remove('swiping');
+      playerBar.classList.add('swipe-snap');
+      playerBar.style.transform = 'translate3d(0, 0, 0)';
+      if (snapResetTimer) clearTimeout(snapResetTimer);
+      snapResetTimer = setTimeout(() => {
+        playerBar.classList.remove('swipe-snap');
+        if (playerBar.style.transform === 'translate3d(0, 0, 0)' || playerBar.style.transform === 'translate3d(0px, 0px, 0px)') {
+          playerBar.style.transform = '';
+        }
+      }, 360);
+    };
+
+    const animateTrackEntry = (dirClass) => {
+      if (!trackInfo) return;
+      trackInfo.classList.remove('slide-from-right', 'slide-from-left');
+      void trackInfo.offsetWidth;
+      trackInfo.classList.add(dirClass);
+      setTimeout(() => {
+        trackInfo.classList.remove('slide-from-right', 'slide-from-left');
+      }, 320);
+    };
+
+    playerBar.addEventListener('touchstart', (e) => {
+      if (e.touches.length !== 1) {
+        intent = 'cancel';
+        return;
+      }
+      if (e.target.closest(EXCLUDED_SELECTORS)) {
+        intent = 'cancel';
+        return;
+      }
+      const touch = e.touches[0];
+      startX = touch.clientX;
+      startY = touch.clientY;
+      lastX = startX;
+      lastTime = performance.now();
+      vx = 0;
+      crossedThreshold = false;
+      startedOnButton = Boolean(e.target.closest('button'));
+      deadzone = startedOnButton ? 30 : 18;
+      intent = 'pending';
+    }, { passive: true });
+
+    playerBar.addEventListener('touchmove', (e) => {
+      if (intent === 'idle' || intent === 'cancel') return;
+      if (e.touches.length !== 1) {
+        if (intent === 'swipe') resetBarSpring();
+        intent = 'cancel';
+        return;
+      }
+
+      const touch = e.touches[0];
+      const x = touch.clientX;
+      const y = touch.clientY;
+      const dx = x - startX;
+      const dy = y - startY;
+      const absX = Math.abs(dx);
+      const absY = Math.abs(dy);
+
+      if (intent === 'pending') {
+        if (absY > 14 && absY > absX * 1.1) {
+          intent = 'cancel';
+          return;
+        }
+        const angleOk = startedOnButton ? (absX > absY * 1.9) : (absX > absY * 1.6);
+        if (absX >= deadzone && angleOk) {
+          intent = 'swipe';
+          if (snapResetTimer) clearTimeout(snapResetTimer);
+          playerBar.classList.remove('swipe-snap');
+          playerBar.classList.add('swiping');
+        } else {
+          return;
+        }
+      }
+
+      if (intent === 'swipe') {
+        if (e.cancelable) e.preventDefault();
+        const now = performance.now();
+        const dtMs = Math.max(1, now - lastTime);
+        const instVx = (x - lastX) / dtMs;
+        vx = vx * 0.45 + instVx * 0.55;
+        lastX = x;
+        lastTime = now;
+
+        const visualX = Math.sign(dx) * Math.min(42, Math.pow(Math.max(0, absX - deadzone), 0.85) * 0.62);
+        playerBar.style.transform = `translate3d(${visualX.toFixed(1)}px, 0, 0)`;
+
+        const barW = playerBar.offsetWidth || 360;
+        const distCommit = absX >= Math.max(78, barW * 0.24);
+        if (distCommit && !crossedThreshold) {
+          crossedThreshold = true;
+          this.triggerHaptic('selection');
+        }
+      }
+    }, { passive: false });
+
+    const finishSwipe = (e) => {
+      const prevIntent = intent;
+      intent = 'idle';
+      if (prevIntent !== 'swipe') return;
+
+      suppressClickUntil = performance.now() + 360;
+      const touch = (e.changedTouches && e.changedTouches[0]) || null;
+      const endX = touch ? touch.clientX : lastX;
+      const endY = touch ? touch.clientY : startY;
+      const dx = endX - startX;
+      const dy = endY - startY;
+      const absX = Math.abs(dx);
+      const absY = Math.abs(dy);
+
+      const barW = playerBar.offsetWidth || 360;
+      const byDistance = absX >= Math.max(78, barW * 0.24);
+      const byFlick = absX >= 48 && Math.abs(vx) >= 0.48 && absX > absY * 2.0;
+      const shouldSwitch = (e.type === 'touchend') && (byDistance || byFlick) && Boolean(this.currentTrack || this.queue.length > 0);
+
+      resetBarSpring();
+
+      if (shouldSwitch) {
+        this.triggerHaptic('light');
+        if (dx < 0) {
+          animateTrackEntry('slide-from-right');
+          this.playNext();
+        } else {
+          animateTrackEntry('slide-from-left');
+          this.playPrevious();
+        }
+      }
+    };
+
+    playerBar.addEventListener('touchend', finishSwipe, { passive: true });
+    playerBar.addEventListener('touchcancel', finishSwipe, { passive: true });
   }
 
   bindEvents() {

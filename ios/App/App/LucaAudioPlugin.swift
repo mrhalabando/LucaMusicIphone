@@ -404,7 +404,8 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "setRate", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setEqualizer", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setVolume", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "getState", returnType: CAPPluginReturnPromise)
+        CAPPluginMethod(name: "getState", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "haptic", returnType: CAPPluginReturnPromise)
     ]
 
     private var player: AVPlayer?
@@ -790,7 +791,7 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             self.updateNowPlayingInfo()
         }
 
-        spectrumTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 24.0, repeats: true) { [weak self] _ in
+        spectrumTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
             guard let self = self, self.loadGeneration == generation else { return }
             guard self.isCurrentlyPlaying(), UIApplication.shared.applicationState == .active else { return }
             let bins = self.eqContext.readSpectrum().map { Double($0) }
@@ -939,6 +940,26 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
                 "rate": Double(self.playbackRate),
                 "volume": Double(AVAudioSession.sharedInstance().outputVolume)
             ])
+        }
+    }
+
+    @objc func haptic(_ call: CAPPluginCall) {
+        let style = call.getString("style") ?? "light"
+        DispatchQueue.main.async {
+            if style == "selection" {
+                let gen = UISelectionFeedbackGenerator()
+                gen.prepare()
+                gen.selectionChanged()
+            } else if style == "medium" {
+                let gen = UIImpactFeedbackGenerator(style: .medium)
+                gen.prepare()
+                gen.impactOccurred()
+            } else {
+                let gen = UIImpactFeedbackGenerator(style: .light)
+                gen.prepare()
+                gen.impactOccurred()
+            }
+            call.resolve(["ok": true])
         }
     }
 }

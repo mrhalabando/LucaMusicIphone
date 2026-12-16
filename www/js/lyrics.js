@@ -19,6 +19,7 @@ class LyricsEngine {
     this.currentScrollY = 0;
     this.targetScrollY = 0;
     this.userScrollOverrideUntil = 0;
+    this.lastTickTime = performance.now();
     this.rafId = null;
 
     this.initWheelSupport();
@@ -64,8 +65,9 @@ class LyricsEngine {
   }
 
   startLoop() {
-    const step = () => {
-      this.tick();
+    this.lastTickTime = performance.now();
+    const step = (now) => {
+      this.tick(now);
       this.rafId = requestAnimationFrame(step);
     };
     this.rafId = requestAnimationFrame(step);
@@ -258,7 +260,9 @@ class LyricsEngine {
     }
   }
 
-  tick() {
+  tick(now = performance.now()) {
+    const dt = Math.min(0.05, Math.max(0.001, (now - this.lastTickTime) / 1000));
+    this.lastTickTime = now;
     if (!this.lineRecords.length || !this.audioElement) return;
     if (!this.viewport || this.viewport.offsetParent === null) return;
 
@@ -334,10 +338,11 @@ class LyricsEngine {
       }
     }
 
-    // Continuous damped spring interpolation for vertical lyrics glide
+    // Continuous frame-rate-independent damped spring interpolation (60Hz/120Hz ProMotion)
     const diff = this.targetScrollY - this.currentScrollY;
     if (Math.abs(diff) > 0.1) {
-      this.currentScrollY += diff * 0.10;
+      const factor = 1 - Math.exp(-6.5 * dt);
+      this.currentScrollY += diff * factor;
       this.container.style.transform = `translate3d(0, ${-this.currentScrollY.toFixed(2)}px, 0)`;
     }
   }

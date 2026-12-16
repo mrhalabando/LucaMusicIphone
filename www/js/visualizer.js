@@ -17,6 +17,7 @@ class AudioVisualizer {
     this.smoothedSecondary = new Float32Array(this.numPoints);
     this.nativeSpectrum = null;
     this.lastNativeSpectrumAt = 0;
+    this.lastRenderTime = performance.now();
     this.phase = 0;
 
     document.addEventListener('visibilitychange', () => {
@@ -45,6 +46,7 @@ class AudioVisualizer {
 
   start() {
     if (!this.animationId && this.isVisible && !document.hidden) {
+      this.lastRenderTime = performance.now();
       this.render();
     }
   }
@@ -106,8 +108,10 @@ class AudioVisualizer {
     ctx.restore();
   }
 
-  render() {
-    this.animationId = requestAnimationFrame(() => this.render());
+  render(now = performance.now()) {
+    this.animationId = requestAnimationFrame((t) => this.render(t));
+    const dt = Math.min(0.05, Math.max(0.001, (now - this.lastRenderTime) / 1000));
+    this.lastRenderTime = now;
     if (!this.ctx || !this.audio || this.audio.paused) return;
 
     const width = this.canvas.width;
@@ -115,11 +119,13 @@ class AudioVisualizer {
     this.ctx.clearRect(0, 0, width, height);
 
     const rate = Number(this.audio.playbackRate) || 1.0;
-    this.phase += 0.065 * rate;
+    this.phase += 3.9 * dt * rate;
     const baseY = height - 3;
     const maxAmp = height - 7;
     const n = this.numPoints;
-    const useNative = Boolean(this.nativeSpectrum && (performance.now() - this.lastNativeSpectrumAt) < 400);
+    const useNative = Boolean(this.nativeSpectrum && (now - this.lastNativeSpectrumAt) < 400);
+    const alpha1 = 1 - Math.exp(-(useNative ? 21.0 : 14.5) * dt);
+    const alpha2 = 1 - Math.exp(-(useNative ? 14.5 : 10.5) * dt);
 
     const primaryPts = [];
     const secondaryPts = [];
@@ -155,8 +161,8 @@ class AudioVisualizer {
         target2 = (0.28 + 0.44 * waveB * pulse) * edgeWindow;
       }
 
-      this.smoothedPrimary[i] += (target1 - this.smoothedPrimary[i]) * (useNative ? 0.30 : 0.22);
-      this.smoothedSecondary[i] += (target2 - this.smoothedSecondary[i]) * (useNative ? 0.22 : 0.16);
+      this.smoothedPrimary[i] += (target1 - this.smoothedPrimary[i]) * alpha1;
+      this.smoothedSecondary[i] += (target2 - this.smoothedSecondary[i]) * alpha2;
 
       primaryPts.push({
         x,

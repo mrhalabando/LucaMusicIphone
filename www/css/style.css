@@ -129,6 +129,7 @@ button svg {
   overflow: hidden;
   pointer-events: none;
   opacity: 0;
+  transform: translateZ(0);
   transition: opacity 0.8s var(--spring-ease);
 }
 
@@ -154,6 +155,7 @@ button svg {
   overflow: hidden;
   pointer-events: none;
   opacity: 0;
+  transform: translateZ(0);
   transition: opacity 0.75s var(--spring-ease);
 }
 
@@ -914,6 +916,7 @@ button svg {
 .track-list {
   display: flex;
   flex-direction: column;
+  contain: layout style;
 }
 
 .track-row {
@@ -1293,6 +1296,7 @@ button svg {
 
 .queue-list {
   flex: 1;
+  contain: layout style;
   min-height: 0;
   overflow-y: auto;
   display: flex;
@@ -1405,6 +1409,16 @@ button svg {
     var(--shadow-floating);
   backdrop-filter: blur(46px) saturate(175%);
   -webkit-backdrop-filter: blur(46px) saturate(175%);
+  transform: translateZ(0);
+}
+
+.player-bar.swiping {
+  transition: none !important;
+  will-change: transform;
+}
+
+.player-bar.swipe-snap {
+  transition: transform 0.34s var(--spring-ease), background 0.5s ease !important;
 }
 
 /* Left Track Pill */
@@ -1418,6 +1432,36 @@ button svg {
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.036);
   border: 1px solid var(--glass-hairline-subtle);
+}
+
+.player-track-info.slide-from-right {
+  animation: trackSlideFromRight 0.28s var(--spring-ease) both;
+}
+
+.player-track-info.slide-from-left {
+  animation: trackSlideFromLeft 0.28s var(--spring-ease) both;
+}
+
+@keyframes trackSlideFromRight {
+  from {
+    opacity: 0;
+    transform: translate3d(26px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes trackSlideFromLeft {
+  from {
+    opacity: 0;
+    transform: translate3d(-26px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
 }
 
 .player-thumb-wrapper {
