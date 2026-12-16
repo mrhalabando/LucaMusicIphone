@@ -806,6 +806,9 @@ button svg {
   width: 100%;
   height: 100%;
   object-fit: cover;
+}
+
+.collection-cover-img.yt-letterbox {
   transform: scale(1.34);
 }
 
@@ -1208,6 +1211,9 @@ button svg {
   width: 100%;
   height: 100%;
   object-fit: cover;
+}
+
+.queue-art.yt-letterbox {
   transform: scale(1.34);
 }
 
@@ -1432,6 +1438,9 @@ button svg {
   width: 100%;
   height: 100%;
   object-fit: cover;
+}
+
+.player-thumb.yt-letterbox {
   transform: scale(1.34);
 }
 

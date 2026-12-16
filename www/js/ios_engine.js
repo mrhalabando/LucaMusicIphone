@@ -47,17 +47,67 @@
     return 0;
   }
 
-  function cleanThumbnail(thumbnails, videoId = '') {
+  function upgradeThumbnailUrl(rawUrl, videoId = '', size = 800) {
+    let u = String(rawUrl || '').trim();
+    if (!u || u.includes('logo.png') || u.includes('icon.')) {
+      return videoId ? `https://i.ytimg.com/vi/${videoId}/maxresdefault.jpg` : 'assets/logo.png';
+    }
+    if (u.startsWith('//')) u = 'https:' + u;
+    if (/googleusercontent\.com|ggpht\.com/i.test(u)) {
+      if (/=w\d+-h\d+/i.test(u)) {
+        u = u.replace(/=w\d+-h\d+[^&?]*$/, `=w${size}-h${size}-l90-rj`);
+      } else if (/=s\d+/i.test(u)) {
+        u = u.replace(/=s\d+[^&?]*$/, `=w${size}-h${size}-l90-rj`);
+      }
+      return u;
+    }
+    const ytMatch = u.match(/^(https?:\/\/i\d*\.ytimg\.com\/vi(?:_webp)?\/[^/]+)\/(?:default|mqdefault|hqdefault|sddefault)\.(jpg|webp)(\?.*)?$/i);
+    if (ytMatch) {
+      return `${ytMatch[1]}/maxresdefault.jpg`;
+    }
+    return u;
+  }
+
+  function applyHiResThumbFallback(imgEl, videoId = '', onTotalFailure = null) {
+    if (!imgEl) return;
+    if (imgEl.dataset) imgEl.dataset.thumbStage = String((Number(imgEl.dataset.thumbStage) || 0) + 1);
+    const cur = imgEl.src || '';
+    const vId = String(videoId || '').trim();
+    if (vId) {
+      if (cur.includes('maxresdefault.jpg')) {
+        imgEl.src = `https://i.ytimg.com/vi/${vId}/sddefault.jpg`;
+        return;
+      }
+      if (cur.includes('sddefault.jpg')) {
+        imgEl.classList?.add('yt-letterbox');
+        imgEl.src = `https://i.ytimg.com/vi/${vId}/hqdefault.jpg`;
+        return;
+      }
+      if (!cur.includes('hqdefault.jpg') && Number(imgEl.dataset?.thumbStage || 0) <= 1) {
+        imgEl.src = `https://i.ytimg.com/vi/${vId}/maxresdefault.jpg`;
+        return;
+      }
+    }
+    imgEl.onerror = null;
+    if (typeof onTotalFailure === 'function') {
+      onTotalFailure();
+    } else {
+      imgEl.classList?.remove('yt-letterbox');
+      imgEl.src = 'assets/logo.png';
+    }
+  }
+
+  window.upgradeThumbnailUrl = upgradeThumbnailUrl;
+  window.applyHiResThumbFallback = applyHiResThumbFallback;
+
+  function cleanThumbnail(thumbnails, videoId = '', size = 800) {
     if (Array.isArray(thumbnails) && thumbnails.length > 0) {
       let best = thumbnails[thumbnails.length - 1]?.url || '';
       if (best) {
-        if (best.startsWith('//')) best = 'https:' + best;
-        // Upgrade tiny 60x60 / 120x120 YTMusic thumbnails to crisp Retina 300x300
-        best = best.replace(/=w\d+-h\d+-[^&?]+$/, '=w300-h300-l90-rj');
-        return best;
+        return upgradeThumbnailUrl(best, videoId, size);
       }
     }
-    if (videoId) return `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+    if (videoId) return `https://i.ytimg.com/vi/${videoId}/maxresdefault.jpg`;
     return 'assets/logo.png';
   }
 
@@ -65,10 +115,7 @@
     if (!track) return null;
     const vId = track.id || track.video_id;
     if (!vId) return null;
-    let thumb = track.thumbnail || track.thumbnail_url || '';
-    if (!thumb || thumb.includes('logo.png') || thumb.includes('icon.')) {
-      thumb = `https://i.ytimg.com/vi/${vId}/hqdefault.jpg`;
-    }
+    const thumb = upgradeThumbnailUrl(track.thumbnail || track.thumbnail_url || '', String(vId), 800);
     const dur = Math.max(0, parseInt(track.duration, 10) || parseDurationStr(track.duration_formatted));
     const parsedAdded = Number(track.added_at);
     const addedAt = Number.isFinite(parsedAdded) && parsedAdded > 0 ? parsedAdded : (Date.now() / 1000);
@@ -141,9 +188,16 @@
   // =========================================================================
   // On-Device Library Storage (Likes, History, Settings)
   // =========================================================================
+  function upgradeTrackThumb(t) {
+    if (!t || typeof t !== 'object') return t;
+    const vId = t.id || t.video_id || '';
+    const hi = upgradeThumbnailUrl(t.thumbnail || t.thumbnail_url || '', vId, 800);
+    return { ...t, thumbnail: hi, thumbnail_url: hi };
+  }
+
   function getLikes() {
     const list = safeJsonParse(localStorage.getItem(STORAGE_KEYS.LIKES), []);
-    return Array.isArray(list) ? list : [];
+    return Array.isArray(list) ? list.map(upgradeTrackThumb) : [];
   }
 
   function saveLikes(list) {
@@ -208,7 +262,7 @@
 
   function getHistory() {
     const list = safeJsonParse(localStorage.getItem(STORAGE_KEYS.HISTORY), []);
-    return Array.isArray(list) ? list : [];
+    return Array.isArray(list) ? list.map(upgradeTrackThumb) : [];
   }
 
   function addHistory(track) {

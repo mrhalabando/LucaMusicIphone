@@ -789,12 +789,16 @@ class MusicPlayer {
 
   updateMediaSessionMetadata() {
     if ('mediaSession' in navigator && this.currentTrack) {
+      const vId = this.currentTrack.id || this.currentTrack.video_id || '';
+      const hiThumb = window.upgradeThumbnailUrl
+        ? window.upgradeThumbnailUrl(this.currentTrack.thumbnail || this.currentTrack.thumbnail_url || '', vId, 1200)
+        : (this.currentTrack.thumbnail || 'assets/logo.png');
       navigator.mediaSession.metadata = new MediaMetadata({
         title: this.currentTrack.title,
         artist: this.currentTrack.artist,
         album: this.currentTrack.album || 'LucaMusic',
         artwork: [
-          { src: this.currentTrack.thumbnail || 'assets/logo.png', sizes: '512x512', type: 'image/png' }
+          { src: hiThumb, sizes: '1200x1200', type: 'image/jpeg' }
         ]
       });
     }
@@ -873,6 +877,10 @@ class MusicPlayer {
         this.totalDurationElem.textContent = this.formatTime(resolvedDur);
       }
 
+      const hiArtwork = window.upgradeThumbnailUrl
+        ? window.upgradeThumbnailUrl(track.thumbnail || track.thumbnail_url || data.thumbnail || '', videoId, 1200)
+        : (track.thumbnail || data.thumbnail || '');
+
       if (this.nativeAudio) {
         await this.nativeAudio.loadTrack({
           url: data.stream_url,
@@ -881,7 +889,7 @@ class MusicPlayer {
           title: track.title || data.title || 'Unknown Title',
           artist: track.artist || data.artist || 'Unknown Artist',
           album: track.album || 'LucaMusic',
-          artworkUrl: track.thumbnail || data.thumbnail || '',
+          artworkUrl: hiArtwork,
           autoPlay: true
         });
         this.nativeAudio.setEqualizer(this.equalizerGains);
@@ -1198,28 +1206,40 @@ class MusicPlayer {
     this.playerArtist.textContent = track.artist;
 
     const vId = track.id || track.video_id;
-    const ytDefaultThumb = vId ? `https://i.ytimg.com/vi/${vId}/hqdefault.jpg` : 'assets/logo.png';
-    let thumbSrc = track.thumbnail || track.thumbnail_url || '';
-    if (!thumbSrc || thumbSrc.includes('logo.png') || thumbSrc.includes('icon.')) {
-      thumbSrc = ytDefaultThumb;
-    }
+    const rawThumb = track.thumbnail || track.thumbnail_url || '';
+    const thumbSrc = window.upgradeThumbnailUrl
+      ? window.upgradeThumbnailUrl(rawThumb, vId, 1200)
+      : (rawThumb || (vId ? `https://i.ytimg.com/vi/${vId}/maxresdefault.jpg` : 'assets/logo.png'));
+
+    const handleThumbErr = (imgEl) => {
+      if (window.applyHiResThumbFallback) {
+        window.applyHiResThumbFallback(imgEl, vId);
+      } else if (vId && imgEl.src !== `https://i.ytimg.com/vi/${vId}/hqdefault.jpg`) {
+        imgEl.src = `https://i.ytimg.com/vi/${vId}/hqdefault.jpg`;
+      }
+    };
 
     const drawerPlaceholder = document.getElementById('drawerPlaceholder');
     const playerPlaceholder = document.getElementById('playerPlaceholder');
 
     if (vId && thumbSrc && !thumbSrc.includes('logo.png')) {
+      this.playerThumb.classList.remove('yt-letterbox');
+      if (this.playerThumb.dataset) this.playerThumb.dataset.thumbStage = '0';
+      this.playerThumb.onerror = () => handleThumbErr(this.playerThumb);
       this.playerThumb.style.display = 'block';
       this.playerThumb.src = thumbSrc;
       if (playerPlaceholder) playerPlaceholder.style.display = 'none';
 
+      this.drawerArt.classList.remove('yt-letterbox');
+      if (this.drawerArt.dataset) this.drawerArt.dataset.thumbStage = '0';
+      this.drawerArt.onerror = () => handleThumbErr(this.drawerArt);
       this.drawerArt.style.display = 'block';
       this.drawerArt.src = thumbSrc;
       if (drawerPlaceholder) drawerPlaceholder.style.display = 'none';
 
       if (this.bgArtImg && this.artBackdropWrap) {
-        this.bgArtImg.onerror = () => {
-          if (this.bgArtImg.src !== ytDefaultThumb) this.bgArtImg.src = ytDefaultThumb;
-        };
+        if (this.bgArtImg.dataset) this.bgArtImg.dataset.thumbStage = '0';
+        this.bgArtImg.onerror = () => handleThumbErr(this.bgArtImg);
         this.bgArtImg.src = thumbSrc;
         this.artBackdropWrap.classList.add('active');
       }
@@ -1230,14 +1250,6 @@ class MusicPlayer {
       this.drawerArt.style.display = 'none';
       if (drawerPlaceholder) drawerPlaceholder.style.display = 'flex';
     }
-
-    this.playerThumb.onerror = () => {
-      if (this.playerThumb.src !== ytDefaultThumb) this.playerThumb.src = ytDefaultThumb;
-    };
-
-    this.drawerArt.onerror = () => {
-      if (this.drawerArt.src !== ytDefaultThumb) this.drawerArt.src = ytDefaultThumb;
-    };
 
     this.drawerTitle.textContent = track.title;
     this.drawerArtist.textContent = track.artist;
@@ -1275,16 +1287,15 @@ class MusicPlayer {
     this.queue.forEach((track, idx) => {
       const isCurrent = idx === this.currentIndex;
       const vId = track.id || track.video_id;
-      const ytDefaultThumb = vId ? `https://i.ytimg.com/vi/${vId}/hqdefault.jpg` : 'assets/logo.png';
-      let thumbSrc = track.thumbnail || track.thumbnail_url || ytDefaultThumb;
-      if (!thumbSrc || thumbSrc.includes('logo.png') || thumbSrc.includes('icon.')) {
-        thumbSrc = ytDefaultThumb;
-      }
+      const rawThumb = track.thumbnail || track.thumbnail_url || '';
+      const thumbSrc = window.upgradeThumbnailUrl
+        ? window.upgradeThumbnailUrl(rawThumb, vId, 800)
+        : (rawThumb || (vId ? `https://i.ytimg.com/vi/${vId}/maxresdefault.jpg` : 'assets/logo.png'));
 
       const item = document.createElement('div');
       item.className = `queue-item ${isCurrent ? 'active' : ''}`;
       item.innerHTML = `
-        <img src="${thumbSrc}" referrerpolicy="no-referrer" class="queue-item-thumb" onerror="if(this.src!=='${ytDefaultThumb}'){this.src='${ytDefaultThumb}';}">
+        <img src="${thumbSrc}" referrerpolicy="no-referrer" class="queue-item-thumb" onerror="window.applyHiResThumbFallback?.(this,'${vId || ''}')">
         <div class="queue-item-details">
           <div class="queue-item-title">${track.title}</div>
           <div class="queue-item-artist">${track.artist}</div>

@@ -204,6 +204,9 @@ class App {
         this.searchResultsContainer.style.display = 'none';
         if (this.searchEmptyState) this.searchEmptyState.style.display = 'flex';
         clearTimeout(this.searchDebounceTimer);
+        if (this.currentView === 'search') {
+          this.switchView(this.lastMainView || 'liked');
+        }
         return;
       }
 
@@ -238,7 +241,14 @@ class App {
       this.searchSuggestions.style.display = 'none';
       this.searchResultsContainer.style.display = 'none';
       if (this.searchEmptyState) this.searchEmptyState.style.display = 'flex';
-      this.searchInput.focus();
+      if (this.currentView === 'search') {
+        this.switchView(this.lastMainView || 'liked');
+      }
+      if (window.innerWidth > 860) {
+        this.searchInput.focus();
+      } else {
+        this.searchInput.blur();
+      }
     });
 
     document.addEventListener('click', (e) => {
@@ -576,7 +586,7 @@ class App {
       this.queueToggleBtn?.classList.remove('active');
       document.getElementById('app')?.classList.remove('queue-open');
     }
-    if (viewName !== 'lyrics') {
+    if (viewName !== 'lyrics' && viewName !== 'search') {
       this.lastMainView = viewName;
     }
     this.currentView = viewName;
@@ -795,7 +805,9 @@ class App {
       album: '',
       duration,
       duration_formatted: info.duration_formatted || '0:00',
-      thumbnail: info.thumbnail || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+      thumbnail: window.upgradeThumbnailUrl
+        ? window.upgradeThumbnailUrl(info.thumbnail || '', videoId, 800)
+        : (info.thumbnail || `https://i.ytimg.com/vi/${videoId}/maxresdefault.jpg`),
     };
   }
 
@@ -836,11 +848,10 @@ class App {
 
     tracks.forEach((track, index) => {
       const trackId = track.id || track.video_id;
-      const ytDefaultThumb = trackId ? `https://i.ytimg.com/vi/${trackId}/hqdefault.jpg` : 'assets/logo.png';
-      let thumb = track.thumbnail || track.thumbnail_url || track.cover_url || '';
-      if (!thumb || thumb.includes('logo.png') || thumb.includes('icon.')) {
-        thumb = ytDefaultThumb;
-      }
+      const rawThumb = track.thumbnail || track.thumbnail_url || track.cover_url || '';
+      const thumb = window.upgradeThumbnailUrl
+        ? window.upgradeThumbnailUrl(rawThumb, trackId, 800)
+        : (rawThumb || (trackId ? `https://i.ytimg.com/vi/${trackId}/maxresdefault.jpg` : 'assets/logo.png'));
       track.id = trackId;
       track.thumbnail = thumb;
 
@@ -852,7 +863,7 @@ class App {
       row.dataset.trackId = trackId;
       row.innerHTML = `
         <div class="row-index">${index + 1}</div>
-        <img src="${thumb}" referrerpolicy="no-referrer" class="row-thumb" loading="lazy" onerror="if(this.src!=='${ytDefaultThumb}'){this.src='${ytDefaultThumb}';}else{this.onerror=null;this.src='assets/logo.png';}">
+        <img src="${thumb}" referrerpolicy="no-referrer" class="row-thumb" loading="lazy" onerror="window.applyHiResThumbFallback?.(this,'${trackId || ''}')">
         <div class="row-info">
           <div class="row-title">${track.title}</div>
           <div class="row-artist">${track.artist}</div>
@@ -937,12 +948,19 @@ class App {
 
       if (likes.length > 0 && this.likedBannerImg) {
         const firstId = likes[0].id || likes[0].video_id;
-        const ytFallback = firstId ? `https://i.ytimg.com/vi/${firstId}/hqdefault.jpg` : '';
-        const thumb = likes[0].thumbnail || ytFallback;
+        const rawThumb = likes[0].thumbnail || likes[0].thumbnail_url || '';
+        const thumb = window.upgradeThumbnailUrl
+          ? window.upgradeThumbnailUrl(rawThumb, firstId, 1200)
+          : (rawThumb || (firstId ? `https://i.ytimg.com/vi/${firstId}/maxresdefault.jpg` : ''));
         if (thumb && !thumb.includes('logo.png')) {
+          this.likedBannerImg.classList.remove('yt-letterbox');
+          if (this.likedBannerImg.dataset) this.likedBannerImg.dataset.thumbStage = '0';
           this.likedBannerImg.onerror = () => {
-            if (ytFallback && this.likedBannerImg.src !== ytFallback) {
-              this.likedBannerImg.src = ytFallback;
+            if (window.applyHiResThumbFallback) {
+              window.applyHiResThumbFallback(this.likedBannerImg, firstId, () => {
+                this.likedBannerImg.style.display = 'none';
+                if (this.likedBannerPlaceholder) this.likedBannerPlaceholder.style.display = 'flex';
+              });
             } else {
               this.likedBannerImg.onerror = null;
               this.likedBannerImg.style.display = 'none';
@@ -1003,12 +1021,19 @@ class App {
 
       if (history.length > 0 && this.historyBannerImg) {
         const firstId = history[0].id || history[0].video_id;
-        const ytFallback = firstId ? `https://i.ytimg.com/vi/${firstId}/hqdefault.jpg` : '';
-        const thumb = history[0].thumbnail || ytFallback;
+        const rawThumb = history[0].thumbnail || history[0].thumbnail_url || '';
+        const thumb = window.upgradeThumbnailUrl
+          ? window.upgradeThumbnailUrl(rawThumb, firstId, 1200)
+          : (rawThumb || (firstId ? `https://i.ytimg.com/vi/${firstId}/maxresdefault.jpg` : ''));
         if (thumb && !thumb.includes('logo.png')) {
+          this.historyBannerImg.classList.remove('yt-letterbox');
+          if (this.historyBannerImg.dataset) this.historyBannerImg.dataset.thumbStage = '0';
           this.historyBannerImg.onerror = () => {
-            if (ytFallback && this.historyBannerImg.src !== ytFallback) {
-              this.historyBannerImg.src = ytFallback;
+            if (window.applyHiResThumbFallback) {
+              window.applyHiResThumbFallback(this.historyBannerImg, firstId, () => {
+                this.historyBannerImg.style.display = 'none';
+                if (this.historyBannerPlaceholder) this.historyBannerPlaceholder.style.display = 'flex';
+              });
             } else {
               this.historyBannerImg.onerror = null;
               this.historyBannerImg.style.display = 'none';
