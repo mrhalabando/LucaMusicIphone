@@ -2,6 +2,7 @@ import Foundation
 import UIKit
 import AVFoundation
 import CoreMedia
+import AudioToolbox
 import MediaPlayer
 import Accelerate
 import os.lock
@@ -300,14 +301,14 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         ) { [weak self] note in
             guard let self = self,
                   let info = note.userInfo,
-                  let typeRaw = info[AVAudioSession.interruptionTypeKey] as? UInt,
+                  let typeRaw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
                   let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else {
                 return
             }
             if type == .began {
                 self.pauseInternal(emitEvent: true)
             } else if type == .ended {
-                let optRaw = info[AVAudioSession.interruptionOptionKey] as? UInt ?? 0
+                let optRaw = info[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
                 let opts = AVAudioSession.InterruptionOptions(rawValue: optRaw)
                 if opts.contains(.shouldResume), self.isPlayingState || self.autoPlayPending {
                     self.playInternal()
@@ -322,7 +323,7 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         ) { [weak self] note in
             guard let self = self,
                   let info = note.userInfo,
-                  let reasonRaw = info[AVAudioSession.routeChangeReasonKey] as? UInt,
+                  let reasonRaw = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
                   let reason = AVAudioSession.RouteChangeReason(rawValue: reasonRaw) else {
                 return
             }
@@ -718,10 +719,11 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         if dur > 0 { lastKnownPositionSeconds = dur }
 
         decodeQueue.async { [weak self] in
-            self?.playbackToken += 1
-            self?.assetReader?.cancelReading()
-            self?.assetReader = nil
-            self?.trackOutput = nil
+            guard let self = self else { return }
+            self.playbackToken += 1
+            self.assetReader?.cancelReading()
+            self.assetReader = nil
+            self.trackOutput = nil
         }
         playerNode.stop()
         playerNode.reset()
@@ -846,7 +848,7 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         let partURL = cacheDir.appendingPathComponent("\(key)_\(UUID().uuidString.prefix(8)).part")
         FileManager.default.createFile(atPath: partURL.path, contents: nil)
 
-        let finishWithSuccess = { [weak self] in
+        let finishWithSuccess: () -> Void = { [weak self] in
             do {
                 if FileManager.default.fileExists(atPath: destURL.path) {
                     try? FileManager.default.removeItem(at: destURL)
@@ -959,9 +961,9 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
                let data = data, !data.isEmpty, error == nil {
                 do {
                     let handle = try FileHandle(forWritingTo: partURL)
-                    handle.seekToEndOfFile()
-                    handle.write(data)
-                    try? handle.close()
+                    defer { try? handle.close() }
+                    _ = try handle.seekToEnd()
+                    try handle.write(contentsOf: data)
                     self.fetchRangeChunk(
                         ranges: ranges,
                         idx: idx + 1,
@@ -1079,7 +1081,6 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
     private func openAndPlayLocalFile(_ fileURL: URL, generation: Int) {
         let asset = AVURLAsset(url: fileURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
         Task { [weak self] in
-            guard let self = self else { return }
             let tracks = try? await asset.loadTracks(withMediaType: .audio)
             let durTime: CMTime?
             if #available(iOS 16.0, *) {
@@ -1093,7 +1094,7 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
                 durTime = loadedDur
             }
             DispatchQueue.main.async {
-                guard self.loadGeneration == generation else { return }
+                guard let self = self, self.loadGeneration == generation else { return }
                 guard let audioTrack = tracks?.first else {
                     // Corrupted or unsupported cache file: delete and try HLS fallback if present
                     try? FileManager.default.removeItem(at: fileURL)
@@ -1230,7 +1231,10 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         let maxSeek = dur > 0.35 ? dur - 0.25 : max(0.0, dur)
         let target = max(0.0, min(seconds, maxSeek))
 
-        if let asset = currentAsset, let track = currentAudioTrack {
+        let media = decodeQueue.sync { () -> (AVURLAsset?, AVAssetTrack?) in
+            return (self.currentAsset, self.currentAudioTrack)
+        }
+        if let asset = media.0, let track = media.1 {
             let gen = loadGeneration
             startEngineStream(
                 asset: asset,
@@ -1295,7 +1299,11 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
 
         if playbackToken == token && readerReachedEOF && scheduledBufferCount == 0 {
             DispatchQueue.main.async { [weak self] in
-                guard let self = self, self.playbackToken == token else { return }
+                guard let self = self else { return }
+                let stillValid = self.decodeQueue.sync { () -> Bool in
+                    return self.playbackToken == token
+                }
+                guard stillValid else { return }
                 self.handleTrackEnded(generation: generation)
             }
         } else if playbackToken == token && reader.status == .failed && scheduledBufferCount == 0 {
@@ -1401,10 +1409,11 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         playerNode.stop()
         playerNode.reset()
         decodeQueue.async { [weak self] in
-            self?.playbackToken += 1
-            self?.assetReader?.cancelReading()
-            self?.assetReader = nil
-            self?.trackOutput = nil
+            guard let self = self else { return }
+            self.playbackToken += 1
+            self.assetReader?.cancelReading()
+            self.assetReader = nil
+            self.trackOutput = nil
         }
 
         usingFallbackPlayer = true
@@ -1451,8 +1460,11 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
 
         fallbackRateObs = fp.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
             DispatchQueue.main.async {
-                guard let self = self, self.loadGeneration == generation, self.usingFallbackPlayer else { return }
-                let playing = (self.fallbackPlayer?.timeControlStatus != .paused) || ((self.fallbackPlayer?.rate ?? 0) > 0.01)
+                guard let self = self,
+                      self.loadGeneration == generation,
+                      self.usingFallbackPlayer,
+                      let currentFP = self.fallbackPlayer else { return }
+                let playing = (currentFP.timeControlStatus != .paused) || (currentFP.rate > 0.01)
                 self.isPlayingState = playing
                 self.notifyListeners(playing ? "play" : "pause", data: [:])
                 self.updateNowPlayingInfo()
@@ -1518,7 +1530,7 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         if visualizerActive {
             installVisualizerTapIfNeeded()
         }
-        let needsReschedule = decodeQueue.sync {
+        let needsReschedule = decodeQueue.sync { () -> Bool in
             return self.scheduledBufferCount == 0 && !self.readerReachedEOF
         }
         if needsReschedule {
@@ -1573,15 +1585,16 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         playerNode.reset()
 
         decodeQueue.async { [weak self] in
-            self?.playbackToken += 1
-            self?.assetReader?.cancelReading()
-            self?.assetReader = nil
-            self?.trackOutput = nil
-            self?.currentAsset = nil
-            self?.currentAudioTrack = nil
-            self?.scheduledBufferCount = 0
-            self?.queuedFrames = 0
-            self?.readerReachedEOF = false
+            guard let self = self else { return }
+            self.playbackToken += 1
+            self.assetReader?.cancelReading()
+            self.assetReader = nil
+            self.trackOutput = nil
+            self.currentAsset = nil
+            self.currentAudioTrack = nil
+            self.scheduledBufferCount = 0
+            self.queuedFrames = 0
+            self.readerReachedEOF = false
         }
 
         removeVisualizerTapIfNeeded()

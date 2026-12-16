@@ -27,6 +27,7 @@ workflows:
         script: |
           cd ios/App
           xcodebuild \
+            -quiet \
             -workspace App.xcworkspace \
             -scheme App \
             -configuration Release \
