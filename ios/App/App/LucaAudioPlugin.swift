@@ -51,6 +51,10 @@ final class LucaEQSharedState {
         return (eqGains[0], eqGains[1], eqGains[2])
     }
 
+    func isEQActive() -> Bool {
+        return abs(eqGains[0]) >= 0.05 || abs(eqGains[1]) >= 0.05 || abs(eqGains[2]) >= 0.05
+    }
+
     func setActiveGeneration(_ gen: Int32) {
         activeGeneration.pointee = gen
     }
@@ -452,6 +456,10 @@ private func lucaTapProcess(
     let storage: UnsafeMutableRawPointer? = MTAudioProcessingTapGetStorage(tap)
     guard let ptr = storage else { return }
     let ctx = Unmanaged<LucaTapDSP>.fromOpaque(ptr).takeUnretainedValue()
+    if (flags & kMTAudioProcessingTapFlag_StartOfStream) != 0 ||
+       (flagsOut.pointee & kMTAudioProcessingTapFlag_StartOfStream) != 0 {
+        ctx.resetLocalStates()
+    }
     ctx.process(bufferList: bufferListInOut, frameCount: Int(numberFramesOut.pointee))
 }
 
@@ -487,7 +495,8 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
     private var endedEmittedForItem: Bool = false
     private var autoPlayPending: Bool = true
     private var loadGeneration: Int = 0
-    private var launchedGeneration: Int = -1
+    private var pendingSeekTime: Double? = nil
+    private var tapAttachedForGeneration: Int = -1
     private var visualizerActive: Bool = false
     private var lastNowPlayingPushAt: TimeInterval = 0
     private var suppressHardwareVolumeEventUntil: TimeInterval = 0
@@ -530,6 +539,7 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
                 self.autoPlayPending = false
                 self.player?.pause()
                 self.player?.rate = 0.0
+                self.player?.isMuted = true
                 self.emitPlayState()
             }
         }
@@ -607,7 +617,11 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
                 guard let self = self else { return .commandFailed }
                 self.autoPlayPending = true
                 self.configureAudioSession()
-                self.player?.playImmediately(atRate: self.playbackRate)
+                self.applyVolumeToPlayer(updateHardware: false)
+                if #available(iOS 16.0, *) {
+                    self.player?.defaultRate = self.playbackRate
+                }
+                self.player?.rate = self.playbackRate
                 self.emitPlayState()
                 return .success
             }
@@ -616,6 +630,7 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
                 self.autoPlayPending = false
                 self.player?.pause()
                 self.player?.rate = 0.0
+                self.player?.isMuted = true
                 self.emitPlayState()
                 return .success
             }
@@ -625,10 +640,15 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
                     self.autoPlayPending = false
                     p.pause()
                     p.rate = 0.0
+                    p.isMuted = true
                 } else {
                     self.autoPlayPending = true
                     self.configureAudioSession()
-                    self.player?.playImmediately(atRate: self.playbackRate)
+                    self.applyVolumeToPlayer(updateHardware: false)
+                    if #available(iOS 16.0, *) {
+                        self.player?.defaultRate = self.playbackRate
+                    }
+                    self.player?.rate = self.playbackRate
                 }
                 self.emitPlayState()
                 return .success
@@ -679,6 +699,8 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         let oldItem = currentItem
         player = nil
         currentItem = nil
+        pendingSeekTime = nil
+        tapAttachedForGeneration = -1
 
         if let p = oldPlayer {
             p.pause()
@@ -781,47 +803,81 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
-    private func beginPlayback(asset: AVURLAsset, audioTrack: AVAssetTrack?, generation: Int) {
-        guard loadGeneration == generation, launchedGeneration != generation else { return }
-        launchedGeneration = generation
+    private func attachEQTapIfNeeded(to item: AVPlayerItem, generation: Int) {
+        guard loadGeneration == generation,
+              currentItem === item,
+              item.status == .readyToPlay,
+              item.audioMix == nil,
+              tapAttachedForGeneration != generation,
+              !didTryHlsFallback,
+              eqShared.isEQActive() else {
+            return
+        }
+        tapAttachedForGeneration = generation
 
+        Task { [weak self] in
+            guard let audioTrack = try? await item.asset.loadTracks(withMediaType: .audio).first else {
+                return
+            }
+            DispatchQueue.main.async {
+                guard let self = self,
+                      self.loadGeneration == generation,
+                      self.currentItem === item,
+                      item.status == .readyToPlay,
+                      item.audioMix == nil,
+                      !self.didTryHlsFallback,
+                      self.eqShared.isEQActive() else {
+                    return
+                }
+                let tapDsp = LucaTapDSP(shared: self.eqShared, generation: Int32(generation))
+                let mixBuilt = withExtendedLifetime(tapDsp) { () -> AVMutableAudioMix? in
+                    var callbacks = MTAudioProcessingTapCallbacks(
+                        version: kMTAudioProcessingTapCallbacksVersion_0,
+                        clientInfo: Unmanaged.passUnretained(tapDsp).toOpaque(),
+                        init: lucaTapInit,
+                        finalize: lucaTapFinalize,
+                        prepare: lucaTapPrepare,
+                        unprepare: lucaTapUnprepare,
+                        process: lucaTapProcess
+                    )
+                    var tap: MTAudioProcessingTap?
+                    let err = MTAudioProcessingTapCreate(
+                        kCFAllocatorDefault,
+                        &callbacks,
+                        kMTAudioProcessingTapCreationFlag_PreEffects,
+                        &tap
+                    )
+                    guard err == noErr, let createdTap = tap else { return nil }
+                    let params = AVMutableAudioMixInputParameters(track: audioTrack)
+                    params.audioTapProcessor = createdTap
+                    let mix = AVMutableAudioMix()
+                    mix.inputParameters = [params]
+                    return mix
+                }
+                if let mix = mixBuilt {
+                    item.audioMix = mix
+                }
+            }
+        }
+    }
+
+    private func startAsset(_ url: URL, attachTap: Bool, generation: Int) {
+        teardownPlayer()
+        endedEmittedForItem = false
+        eqShared.setActiveGeneration(Int32(generation))
+
+        let headers: [String: String] = [
+            "User-Agent": "AppleCoreMedia/1.0.0.24A5264n (iPhone; U; CPU OS 27_3 like Mac OS X; en_us)"
+        ]
+        let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
         let item = AVPlayerItem(asset: asset)
         item.audioTimePitchAlgorithm = .varispeed
 
-        if let track = audioTrack {
-            let tapDsp = LucaTapDSP(shared: eqShared, generation: Int32(generation))
-            let mixBuilt = withExtendedLifetime(tapDsp) { () -> AVMutableAudioMix? in
-                var callbacks = MTAudioProcessingTapCallbacks(
-                    version: kMTAudioProcessingTapCallbacksVersion_0,
-                    clientInfo: Unmanaged.passUnretained(tapDsp).toOpaque(),
-                    init: lucaTapInit,
-                    finalize: lucaTapFinalize,
-                    prepare: lucaTapPrepare,
-                    unprepare: lucaTapUnprepare,
-                    process: lucaTapProcess
-                )
-                var tap: MTAudioProcessingTap?
-                let err = MTAudioProcessingTapCreate(
-                    kCFAllocatorDefault,
-                    &callbacks,
-                    kMTAudioProcessingTapCreationFlag_PostEffects,
-                    &tap
-                )
-                guard err == noErr, let createdTap = tap else { return nil }
-                let params = AVMutableAudioMixInputParameters(track: track)
-                params.audioTapProcessor = createdTap
-                let mix = AVMutableAudioMix()
-                mix.inputParameters = [params]
-                return mix
-            }
-            if let mix = mixBuilt {
-                item.audioMix = mix
-            }
-        }
-
-        // Assign audioMix BEFORE creating a brand-new AVPlayer so CoreMedia never hot-swaps mid-play
         let p = AVPlayer(playerItem: item)
         p.automaticallyWaitsToMinimizeStalling = true
+        if #available(iOS 16.0, *) {
+            p.defaultRate = playbackRate
+        }
         currentItem = item
         player = p
 
@@ -834,16 +890,26 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
                 case .readyToPlay:
                     let dur = self.effectiveDuration()
                     self.notifyListeners("loadedmetadata", data: ["duration": dur])
-                    self.updateNowPlayingInfo()
+                    if attachTap && self.eqShared.isEQActive() {
+                        self.attachEQTapIfNeeded(to: observedItem, generation: generation)
+                    }
+                    if let pending = self.pendingSeekTime {
+                        self.pendingSeekTime = nil
+                        self.seekInternal(seconds: pending)
+                    }
                     if self.autoPlayPending {
                         self.configureAudioSession()
-                        self.player?.playImmediately(atRate: self.playbackRate)
+                        self.applyVolumeToPlayer(updateHardware: false)
+                        if #available(iOS 16.0, *) {
+                            self.player?.defaultRate = self.playbackRate
+                        }
+                        self.player?.rate = self.playbackRate
                         self.emitPlayState()
                     }
+                    self.updateNowPlayingInfo()
                 case .failed:
                     if !self.didTryHlsFallback, !self.hlsFallbackUrl.isEmpty, let hls = URL(string: self.hlsFallbackUrl) {
                         self.didTryHlsFallback = true
-                        self.launchedGeneration = -1
                         self.startAsset(hls, attachTap: false, generation: generation)
                         return
                     }
@@ -880,7 +946,6 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             guard let self = self, self.loadGeneration == generation else { return }
             if !self.didTryHlsFallback, !self.hlsFallbackUrl.isEmpty, let hls = URL(string: self.hlsFallbackUrl) {
                 self.didTryHlsFallback = true
-                self.launchedGeneration = -1
                 self.startAsset(hls, attachTap: false, generation: generation)
                 return
             }
@@ -930,47 +995,33 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
 
         if autoPlayPending {
             configureAudioSession()
-            p.playImmediately(atRate: playbackRate)
+            applyVolumeToPlayer(updateHardware: false)
+            p.rate = playbackRate
             emitPlayState()
         }
         updateNowPlayingInfo()
-    }
-
-    private func startAsset(_ url: URL, attachTap: Bool, generation: Int) {
-        teardownPlayer()
-        endedEmittedForItem = false
-        eqShared.setActiveGeneration(Int32(generation))
-
-        let headers: [String: String] = [
-            "User-Agent": "AppleCoreMedia/1.0.0.24A5264n (iPhone; U; CPU OS 27_3 like Mac OS X; en_us)"
-        ]
-        let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
-
-        if !attachTap {
-            beginPlayback(asset: asset, audioTrack: nil, generation: generation)
-            return
-        }
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
-            guard let self = self, self.loadGeneration == generation, self.launchedGeneration != generation else { return }
-            self.beginPlayback(asset: asset, audioTrack: nil, generation: generation)
-        }
-
-        Task { [weak self] in
-            let track = try? await asset.loadTracks(withMediaType: .audio).first
-            DispatchQueue.main.async {
-                guard let self = self, self.loadGeneration == generation else { return }
-                self.beginPlayback(asset: asset, audioTrack: track, generation: generation)
-            }
-        }
     }
 
     private func seekInternal(seconds: Double) {
         let dur = effectiveDuration()
         let maxSeek = dur > 0.35 ? dur - 0.25 : max(0.0, dur)
         let target = max(0.0, min(seconds, maxSeek))
+        if currentItem?.status != .readyToPlay {
+            pendingSeekTime = target
+            notifyListeners("seeked", data: ["currentTime": target])
+            notifyListeners("timeUpdate", data: [
+                "currentTime": target,
+                "duration": dur,
+                "isPlaying": isCurrentlyPlaying(),
+                "rate": Double(playbackRate)
+            ])
+            updateNowPlayingInfo()
+            return
+        }
+        currentItem?.cancelPendingSeeks()
         let cm = CMTime(seconds: target, preferredTimescale: 600)
-        player?.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+        let tol = CMTime(seconds: 0.15, preferredTimescale: 600)
+        player?.seek(to: cm, toleranceBefore: tol, toleranceAfter: tol) { [weak self] _ in
             guard let self = self else { return }
             DispatchQueue.main.async {
                 self.notifyListeners("seeked", data: ["currentTime": target])
@@ -1004,7 +1055,6 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             guard let self = self else { return }
             self.loadGeneration += 1
             let gen = self.loadGeneration
-            self.launchedGeneration = -1
             self.expectedDuration = dur > 0 ? dur : 0.0
             self.hlsFallbackUrl = hls
             self.didTryHlsFallback = false
@@ -1027,7 +1077,11 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             guard let self = self else { return }
             self.autoPlayPending = true
             self.configureAudioSession()
-            self.player?.playImmediately(atRate: self.playbackRate)
+            self.applyVolumeToPlayer(updateHardware: false)
+            if #available(iOS 16.0, *) {
+                self.player?.defaultRate = self.playbackRate
+            }
+            self.player?.rate = self.playbackRate
             self.emitPlayState()
             call.resolve(["ok": true])
         }
@@ -1039,6 +1093,7 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             self.autoPlayPending = false
             self.player?.pause()
             self.player?.rate = 0.0
+            self.player?.isMuted = true
             self.emitPlayState()
             call.resolve(["ok": true])
         }
@@ -1048,7 +1103,6 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             self.loadGeneration += 1
-            self.launchedGeneration = -1
             self.eqShared.setActiveGeneration(Int32(self.loadGeneration))
             self.autoPlayPending = false
             self.teardownPlayer()
@@ -1086,7 +1140,10 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             guard let self = self else { return }
             self.playbackRate = clamped
             self.currentItem?.audioTimePitchAlgorithm = .varispeed
-            if self.isCurrentlyPlaying() {
+            if #available(iOS 16.0, *) {
+                self.player?.defaultRate = clamped
+            }
+            if self.isCurrentlyPlaying() || self.autoPlayPending {
                 self.player?.rate = clamped
             }
             self.updateNowPlayingInfo()
@@ -1099,6 +1156,16 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         let mid = Float(call.getDouble("mid") ?? 0.0)
         let treble = Float(call.getDouble("treble") ?? 0.0)
         eqShared.setGains(bass: bass, mid: mid, treble: treble)
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if self.eqShared.isEQActive(),
+               let item = self.currentItem,
+               item.status == .readyToPlay,
+               item.audioMix == nil,
+               !self.didTryHlsFallback {
+                self.attachEQTapIfNeeded(to: item, generation: self.loadGeneration)
+            }
+        }
         call.resolve(["ok": true])
     }
 

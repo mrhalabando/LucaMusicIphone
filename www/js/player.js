@@ -501,6 +501,9 @@ class MusicPlayer {
         return;
       }
 
+      this.bgMusicVideo.muted = true;
+      this.bgMusicVideo.defaultMuted = true;
+      this.bgMusicVideo.volume = 0;
       this.bgMusicVideo.dataset.fallbackHls = (data.hls_url && data.hls_url !== data.stream_url) ? data.hls_url : '';
       this.bgMusicVideo.src = data.stream_url;
       this.bgMusicVideo.playbackRate = this.playbackRate || 1.0;
@@ -514,6 +517,8 @@ class MusicPlayer {
         this.videoBackdropWrap?.classList.add('active');
         this.appRoot?.classList.add('video-bg-active');
         if (!this.audio.paused) {
+          this.bgMusicVideo.muted = true;
+          this.bgMusicVideo.volume = 0;
           this.bgMusicVideo.play().catch(() => {});
         }
         this.syncMiniplayerState();
@@ -688,14 +693,16 @@ class MusicPlayer {
     const finishSeek = (e) => {
       if (!this.isSeeking) return;
       const dur = this.getEffectiveDuration();
-      if (dur && typeof e.clientX === 'number') {
-        const pos = calculateSeekPos(e.clientX);
-        this.audio.currentTime = Math.min(pos * dur, Math.max(0, dur - 0.25));
+      if (dur) {
+        const target = (e && typeof e.clientX === 'number')
+          ? (calculateSeekPos(e.clientX) * dur)
+          : (Number(this.seekPreviewTime) || 0);
+        this.audio.currentTime = Math.max(0, Math.min(target, Math.max(0, dur - 0.25)));
       }
       this.isSeeking = false;
       this.seekWrapper.classList.remove('dragging');
       if (this.seekTooltip) this.seekTooltip.style.opacity = '0';
-      if (e.pointerId !== undefined) {
+      if (e && e.pointerId !== undefined) {
         try {
           if (this.seekWrapper.hasPointerCapture(e.pointerId)) {
             this.seekWrapper.releasePointerCapture(e.pointerId);
@@ -706,6 +713,18 @@ class MusicPlayer {
 
     this.seekWrapper.addEventListener('pointerup', finishSeek);
     this.seekWrapper.addEventListener('pointercancel', finishSeek);
+    window.addEventListener('pointermove', (e) => {
+      if (!this.isSeeking) return;
+      const dur = this.getEffectiveDuration();
+      if (!dur) return;
+      const pos = calculateSeekPos(e.clientX);
+      const time = pos * dur;
+      this.seekFill.style.width = `${pos * 100}%`;
+      this.seekPreviewTime = time;
+      this.currentTimeElem.textContent = this.formatTime(time);
+    });
+    window.addEventListener('pointerup', finishSeek);
+    window.addEventListener('pointercancel', finishSeek);
     this.seekWrapper.addEventListener('mouseleave', () => {
       if (!this.isSeeking && this.seekTooltip) {
         this.seekTooltip.style.opacity = '0';
@@ -780,20 +799,27 @@ class MusicPlayer {
   initMiniplayerSwipe() {
     const playerBar = document.querySelector('.player-bar');
     const trackInfo = playerBar?.querySelector('.player-track-info');
-    if (!playerBar) return;
+    if (!playerBar || !trackInfo) return;
 
     let startX = 0;
     let startY = 0;
     let lastX = 0;
     let lastTime = 0;
     let vx = 0;
+    let barW = 360;
     let intent = 'idle'; // 'idle' | 'pending' | 'swipe' | 'cancel'
     let startedOnButton = false;
-    let deadzone = 18;
+    let deadzone = 12;
     let crossedThreshold = false;
     let suppressClickUntil = 0;
     let lastSwipeCommitAt = 0;
-    let snapResetTimer = null;
+
+    // 120Hz rAF critically-damped spring state for .player-track-info (playerBar stays stationary)
+    let currentX = 0;
+    let targetX = 0;
+    let animVx = 0;
+    let animRafId = null;
+    let lastAnimTime = 0;
 
     const EXCLUDED_SELECTORS = '#seekWrapper, #seekTrack, .seekbar-container, #volumeWrapper, #volumeTrack, .volume-container, .speed-popup, .tuner-popup, input';
     const normalizeElement = (node) => (node && node.nodeType === 1 ? node : node?.parentElement || null);
@@ -806,27 +832,46 @@ class MusicPlayer {
       }
     }, true);
 
-    const resetBarSpring = () => {
-      playerBar.classList.remove('swiping');
-      playerBar.classList.add('swipe-snap');
-      playerBar.style.transform = 'translate3d(0, 0, 0)';
-      if (snapResetTimer) clearTimeout(snapResetTimer);
-      snapResetTimer = setTimeout(() => {
-        playerBar.classList.remove('swipe-snap');
-        if (playerBar.style.transform === 'translate3d(0, 0, 0)' || playerBar.style.transform === 'translate3d(0px, 0px, 0px)') {
-          playerBar.style.transform = '';
-        }
-      }, 360);
+    const stepAnim = (now) => {
+      const dt = Math.min(0.05, Math.max(0.001, (now - lastAnimTime) / 1000));
+      lastAnimTime = now;
+
+      if (intent === 'swipe') {
+        const follow = 1 - Math.exp(-36 * dt);
+        currentX += (targetX - currentX) * follow;
+        animVx = 0;
+      } else {
+        const force = -340 * (currentX - targetX) - 34 * animVx;
+        animVx += force * dt;
+        currentX += animVx * dt;
+      }
+
+      const prog = Math.min(1, Math.abs(currentX) / 92);
+      const opacity = Math.max(0.18, 1 - prog * 0.65);
+      const scale = 1 - prog * 0.032;
+      trackInfo.style.transform = `translate3d(${currentX.toFixed(2)}px, 0, 0) scale(${scale.toFixed(4)})`;
+      trackInfo.style.opacity = opacity.toFixed(3);
+
+      if (intent !== 'swipe' && Math.abs(currentX - targetX) < 0.2 && Math.abs(animVx) < 2) {
+        animRafId = null;
+        currentX = 0;
+        targetX = 0;
+        animVx = 0;
+        trackInfo.style.transform = '';
+        trackInfo.style.opacity = '';
+        trackInfo.style.willChange = '';
+        return;
+      }
+
+      animRafId = requestAnimationFrame(stepAnim);
     };
 
-    const animateTrackEntry = (dirClass) => {
-      if (!trackInfo) return;
-      trackInfo.classList.remove('slide-from-right', 'slide-from-left');
-      void trackInfo.offsetWidth;
-      trackInfo.classList.add(dirClass);
-      setTimeout(() => {
-        trackInfo.classList.remove('slide-from-right', 'slide-from-left');
-      }, 320);
+    const startAnim = () => {
+      trackInfo.style.willChange = 'transform, opacity';
+      if (!animRafId) {
+        lastAnimTime = performance.now();
+        animRafId = requestAnimationFrame(stepAnim);
+      }
     };
 
     playerBar.addEventListener('touchstart', (e) => {
@@ -845,16 +890,21 @@ class MusicPlayer {
       lastX = startX;
       lastTime = performance.now();
       vx = 0;
+      barW = playerBar.offsetWidth || 360;
       crossedThreshold = false;
       startedOnButton = Boolean(targetEl?.closest('button'));
-      deadzone = startedOnButton ? 30 : 18;
+      deadzone = startedOnButton ? 26 : 12;
       intent = 'pending';
     }, { passive: true });
 
     playerBar.addEventListener('touchmove', (e) => {
       if (intent === 'idle' || intent === 'cancel') return;
       if (e.touches.length !== 1) {
-        if (intent === 'swipe') resetBarSpring();
+        if (intent === 'swipe') {
+          targetX = 0;
+          animVx = Math.max(-360, Math.min(360, vx * 260));
+          startAnim();
+        }
         intent = 'cancel';
         return;
       }
@@ -872,12 +922,10 @@ class MusicPlayer {
           intent = 'cancel';
           return;
         }
-        const angleOk = startedOnButton ? (absX > absY * 1.9) : (absX > absY * 1.6);
+        const angleOk = startedOnButton ? (absX > absY * 1.85) : (absX > absY * 1.45);
         if (absX >= deadzone && angleOk) {
           intent = 'swipe';
-          if (snapResetTimer) clearTimeout(snapResetTimer);
-          playerBar.classList.remove('swipe-snap');
-          playerBar.classList.add('swiping');
+          startAnim();
         } else {
           return;
         }
@@ -892,15 +940,14 @@ class MusicPlayer {
         lastX = x;
         lastTime = now;
 
-        const visualX = Math.sign(dx) * Math.min(42, Math.pow(Math.max(0, absX - deadzone), 0.85) * 0.62);
-        playerBar.style.transform = `translate3d(${visualX.toFixed(1)}px, 0, 0)`;
+        targetX = 82 * Math.tanh((dx - Math.sign(dx) * deadzone) / 115);
 
-        const barW = playerBar.offsetWidth || 360;
-        const distCommit = absX >= Math.max(78, barW * 0.24);
+        const distCommit = absX >= Math.max(72, barW * 0.22);
         if (distCommit && !crossedThreshold) {
           crossedThreshold = true;
           this.triggerHaptic('selection');
         }
+        startAnim();
       }
     }, { passive: false });
 
@@ -918,26 +965,34 @@ class MusicPlayer {
       const absX = Math.abs(dx);
       const absY = Math.abs(dy);
 
-      const barW = playerBar.offsetWidth || 360;
-      const byDistance = absX >= Math.max(78, barW * 0.24);
-      const byFlick = absX >= 48 && Math.abs(vx) >= 0.48 && absX > absY * 2.0;
+      const byDistance = absX >= Math.max(72, barW * 0.22);
+      const byFlick = absX >= 44 && Math.abs(vx) >= 0.44 && absX > absY * 1.9;
       const shouldSwitch = (e.type === 'touchend') && (byDistance || byFlick) && Boolean(this.currentTrack || this.queue.length > 0);
 
-      resetBarSpring();
+      targetX = 0;
 
       const now = performance.now();
-      if (shouldSwitch && (now - lastSwipeCommitAt) > 240) {
+      if (shouldSwitch && (now - lastSwipeCommitAt) > 260) {
         lastSwipeCommitAt = now;
         this.triggerHaptic('light');
         if (dx < 0) {
-          animateTrackEntry('slide-from-right');
+          currentX = 52;
+          animVx = -220;
+          startAnim();
           setTimeout(() => this.playNext(), 0);
         } else {
           if ((Number(this.audio?.currentTime) || 0) <= 3 && this.currentIndex > 0) {
-            animateTrackEntry('slide-from-left');
+            currentX = -52;
+            animVx = 220;
+          } else {
+            animVx = Math.max(-320, Math.min(320, vx * 240));
           }
+          startAnim();
           setTimeout(() => this.playPrevious(), 0);
         }
+      } else {
+        animVx = Math.max(-360, Math.min(360, vx * 260));
+        startAnim();
       }
     };
 
@@ -1098,6 +1153,8 @@ class MusicPlayer {
 
     this.isLoadingTrack = true;
     this.pausedByUserDuringLoad = false;
+    this.isSeeking = false;
+    this.seekWrapper?.classList.remove('dragging');
 
     try {
       if (this.nativeAudio) {
@@ -1438,6 +1495,10 @@ class MusicPlayer {
   }
 
   onTimeUpdate() {
+    if (this.nativeAudio && !this.isLoadingTrack && Boolean(this.isPlaying) !== Boolean(!this.audio.paused)) {
+      this.isPlaying = !this.audio.paused;
+      this.updatePlayState();
+    }
     const dur = this.getEffectiveDuration();
     if (!dur || this.isSeeking) return;
     const rawCur = Number(this.audio.currentTime) || 0;
