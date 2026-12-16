@@ -124,10 +124,16 @@ class MusicPlayer {
 
     if (this.bgMusicVideo) {
       this.bgMusicVideo.addEventListener('error', () => {
-        if (this.videoBgEnabled) {
-          this.stopVideoBackground();
-          window.app?.showToast("This song has no music video");
+        if (!this.videoBgEnabled) return;
+        const fallbackHls = this.bgMusicVideo.dataset.fallbackHls || '';
+        if (fallbackHls && this.bgMusicVideo.src !== fallbackHls) {
+          this.bgMusicVideo.dataset.fallbackHls = '';
+          this.bgMusicVideo.src = fallbackHls;
+          this.bgMusicVideo.load();
+          return;
         }
+        this.stopVideoBackground();
+        window.app?.showToast("This song has no music video");
       });
     }
   }
@@ -233,6 +239,7 @@ class MusicPlayer {
         return;
       }
 
+      this.bgMusicVideo.dataset.fallbackHls = (data.hls_url && data.hls_url !== data.stream_url) ? data.hls_url : '';
       this.bgMusicVideo.src = data.stream_url;
       this.bgMusicVideo.playbackRate = this.playbackRate || 1.0;
       this.bgMusicVideo.onloadeddata = () => {
@@ -580,9 +587,26 @@ class MusicPlayer {
       this.audio.src = data.stream_url;
       this.audio.load();
 
-      const playPromise = this.audio.play();
-      if (playPromise !== undefined) {
-        await playPromise;
+      try {
+        const playPromise = this.audio.play();
+        if (playPromise !== undefined) {
+          await playPromise;
+        }
+      } catch (primaryErr) {
+        if (primaryErr?.name === 'AbortError' || currentSession !== this.currentPlaySession) {
+          throw primaryErr;
+        }
+        if (data.hls_url && data.hls_url !== data.stream_url) {
+          console.warn('Primary MP4 audio failed, retrying native iOS HLS:', primaryErr);
+          this.audio.src = data.hls_url;
+          this.audio.load();
+          const hlsPromise = this.audio.play();
+          if (hlsPromise !== undefined) {
+            await hlsPromise;
+          }
+        } else {
+          throw primaryErr;
+        }
       }
 
       if (currentSession !== this.currentPlaySession) return;

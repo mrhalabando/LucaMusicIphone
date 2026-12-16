@@ -90,6 +90,8 @@ class App {
     this.historyPos = 0;
     this.searchDebounceTimer = null;
     this.likedTracks = [];
+    this.likedIds = new Set();
+    this._renderedSignatures = new WeakMap();
     this.searchRequestId = 0;
     this.linkLookups = new Map();
 
@@ -168,7 +170,7 @@ class App {
       item.addEventListener('click', () => {
         const view = item.dataset.view;
         this.switchView(view);
-        if (view === 'search') {
+        if (view === 'search' && window.innerWidth > 860) {
           this.searchInput.focus();
         }
       });
@@ -563,6 +565,9 @@ class App {
 
   switchView(viewName, recordHistory = true) {
     if (!viewName) return;
+    const prevView = this.currentView;
+    if (prevView === viewName) return;
+
     if (window.innerWidth <= 860 && this.queueDrawer && !this.queueDrawer.classList.contains('hidden')) {
       this.queueDrawer.classList.add('hidden');
       this.queueToggleBtn?.classList.remove('active');
@@ -578,20 +583,29 @@ class App {
       this.historyPos = this.viewHistory.length - 1;
     }
 
+    const tabOrder = { liked: 0, history: 1, search: 2 };
+    let enterClass = 'view-enter-up';
+    if (viewName in tabOrder && prevView in tabOrder) {
+      enterClass = tabOrder[viewName] >= tabOrder[prevView] ? 'view-enter-right' : 'view-enter-left';
+    } else if (viewName === 'lyrics') {
+      enterClass = 'view-enter-up';
+    } else {
+      enterClass = 'view-enter-fade';
+    }
+
     this.navItems.forEach(item => {
       item.classList.toggle('active', item.dataset.view === viewName);
     });
 
     this.viewPanels.forEach(panel => {
-      panel.classList.remove('active');
+      panel.classList.remove('active', 'view-enter-right', 'view-enter-left', 'view-enter-up', 'view-enter-fade');
       panel.style.display = 'none';
     });
 
     const target = document.getElementById(`${viewName}View`);
     if (target) {
       target.style.display = 'flex';
-      void target.offsetWidth;
-      target.classList.add('active');
+      target.classList.add('active', enterClass);
     }
 
     if (this.contentScroller) {
@@ -602,10 +616,18 @@ class App {
       this.lyricsBtn.classList.toggle('active', viewName === 'lyrics');
     }
 
-    if (viewName === 'liked') this.loadLikedSongs();
-    if (viewName === 'history') this.loadHistory();
-    if (viewName === 'lyrics' && this.player.currentTrack) {
-      this.lyricsEngine.loadLyrics(this.player.currentTrack);
+    // Refresh data after the transition frame starts so the animation runs at a locked 60/120fps
+    if (viewName === 'liked') {
+      requestAnimationFrame(() => this.loadLikedSongs());
+    } else if (viewName === 'history') {
+      requestAnimationFrame(() => this.loadHistory());
+    } else if (viewName === 'lyrics') {
+      if (this.player.currentTrack) {
+        this.lyricsEngine.loadLyrics(this.player.currentTrack);
+      }
+      if (typeof this.lyricsEngine.syncImmediately === 'function') {
+        requestAnimationFrame(() => this.lyricsEngine.syncImmediately());
+      }
     }
   }
 
@@ -773,13 +795,40 @@ class App {
     };
   }
 
-  renderTrackList(container, tracks) {
+  renderTrackList(container, tracks, { force = false } = {}) {
     if (!container) return;
-    container.innerHTML = '';
     if (!tracks || tracks.length === 0) {
+      this._renderedSignatures.set(container, '__empty__');
       container.innerHTML = '<div style="color: var(--text-muted); padding: 24px 12px;">No tracks found.</div>';
       return;
     }
+
+    const signature = tracks.map(t => t.id || t.video_id || '').join('|');
+    const curId = this.player.currentTrack ? (this.player.currentTrack.id || this.player.currentTrack.video_id) : '';
+    const isLikedList = container === this.likedSongsList;
+
+    // Fast path: list unchanged -> update playing/liked classes in <1ms instead of destroying 131 DOM nodes
+    if (!force && this._renderedSignatures.get(container) === signature && container.children.length === tracks.length) {
+      for (let i = 0; i < container.children.length; i++) {
+        const row = container.children[i];
+        const rId = row.dataset.trackId;
+        row.classList.toggle('playing', Boolean(curId && rId === curId));
+        const btn = row.querySelector('.like-btn');
+        if (btn) {
+          const liked = isLikedList || this.likedIds.has(rId);
+          if (btn.classList.contains('liked') !== liked) {
+            btn.classList.toggle('liked', liked);
+            btn.innerHTML = liked
+              ? `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 20.4s-7.5-4.7-7.5-10.3A4.4 4.4 0 0 1 12 7.1a4.4 4.4 0 0 1 7.5 3c0 5.6-7.5 10.3-7.5 10.3Z"/></svg>`
+              : `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20.4s-7.5-4.7-7.5-10.3A4.4 4.4 0 0 1 12 7.1a4.4 4.4 0 0 1 7.5 3c0 5.6-7.5 10.3-7.5 10.3Z"/></svg>`;
+          }
+        }
+      }
+      return;
+    }
+
+    this._renderedSignatures.set(container, signature);
+    const fragment = document.createDocumentFragment();
 
     tracks.forEach((track, index) => {
       const trackId = track.id || track.video_id;
@@ -791,7 +840,8 @@ class App {
       track.id = trackId;
       track.thumbnail = thumb;
 
-      const isPlaying = this.player.currentTrack && (this.player.currentTrack.id === trackId || this.player.currentTrack.video_id === trackId);
+      const isPlaying = Boolean(curId && curId === trackId);
+      const isLikedNow = isLikedList || this.likedIds.has(trackId);
 
       const row = document.createElement('div');
       row.className = `track-row ${isPlaying ? 'playing' : ''}`;
@@ -806,10 +856,10 @@ class App {
         <div class="row-album">${track.album || track.artist || '-'}</div>
         <div class="row-duration">${track.duration_formatted || '0:00'}</div>
         <div class="row-actions">
-          <button class="like-btn" type="button" data-action="like">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M12 20.4s-7.5-4.7-7.5-10.3A4.4 4.4 0 0 1 12 7.1a4.4 4.4 0 0 1 7.5 3c0 5.6-7.5 10.3-7.5 10.3Z"/>
-            </svg>
+          <button class="like-btn${isLikedNow ? ' liked' : ''}" type="button" data-action="like">
+            ${isLikedNow
+              ? '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 20.4s-7.5-4.7-7.5-10.3A4.4 4.4 0 0 1 12 7.1a4.4 4.4 0 0 1 7.5 3c0 5.6-7.5 10.3-7.5 10.3Z"/></svg>'
+              : '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20.4s-7.5-4.7-7.5-10.3A4.4 4.4 0 0 1 12 7.1a4.4 4.4 0 0 1 7.5 3c0 5.6-7.5 10.3-7.5 10.3Z"/></svg>'}
           </button>
         </div>
       `;
@@ -823,10 +873,6 @@ class App {
           : `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20.4s-7.5-4.7-7.5-10.3A4.4 4.4 0 0 1 12 7.1a4.4 4.4 0 0 1 7.5 3c0 5.6-7.5 10.3-7.5 10.3Z"/></svg>`;
       };
 
-      fetch(`/api/likes/${track.id}`).then(r => r.json()).then(d => {
-        if (d.liked) setRowLikedState(true);
-      }).catch(() => {});
-
       row.addEventListener('click', async (e) => {
         const likeBtn = e.target.closest('[data-action="like"]');
         if (likeBtn) {
@@ -834,6 +880,7 @@ class App {
           const isLiked = likeBtn.classList.contains('liked');
           if (isLiked) {
             await fetch(`/api/likes/${track.id}`, { method: 'DELETE' });
+            this.likedIds.delete(track.id);
             setRowLikedState(false);
             this.showToast("Removed from Liked Songs");
           } else {
@@ -842,6 +889,7 @@ class App {
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify(track)
             });
+            this.likedIds.add(track.id);
             setRowLikedState(true);
             this.showToast("Added to Liked Songs");
           }
@@ -852,7 +900,7 @@ class App {
           return;
         }
 
-        document.querySelectorAll('.track-row').forEach(r => r.classList.remove('playing'));
+        document.querySelectorAll('.track-row.playing').forEach(r => r.classList.remove('playing'));
         row.classList.add('playing');
         if (container === this.searchResultsList) {
           this.player.playSearchTrack(track);
@@ -861,8 +909,11 @@ class App {
         }
       });
 
-      container.appendChild(row);
+      fragment.appendChild(row);
     });
+
+    container.innerHTML = '';
+    container.appendChild(fragment);
   }
 
   async loadLikedSongs() {
@@ -874,6 +925,7 @@ class App {
       const data = await resp.json();
       const likes = data.likes || [];
       this.likedTracks = likes;
+      this.likedIds = new Set(likes.map(t => t.id || t.video_id).filter(Boolean));
 
       if (this.likedSongsStats) {
         this.likedSongsStats.textContent = `${likes.length} song${likes.length === 1 ? '' : 's'}`;

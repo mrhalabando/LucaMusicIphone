@@ -477,40 +477,81 @@
     if (!forceRefresh && cachedVisitorData && visitorDataExpiresAt > now) {
       return cachedVisitorData;
     }
+
+    // 1. Primary: YouTube InnerTube visitor_id endpoint (pure valid JSON — CapacitorHttp on iOS parses cleanly!)
     try {
-      const resp = await nativeRequest('https://www.youtube.com/sw.js_data', {
+      const resp = await nativeRequest('https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false', {
+        method: 'POST',
         headers: {
+          'Content-Type': 'application/json',
           'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15'
+        },
+        data: {
+          context: {
+            client: {
+              clientName: 'WEB',
+              clientVersion: '2.20250212.01.00',
+              hl: 'en',
+              gl: 'US'
+            }
+          }
         },
         timeoutMs: 6000
       });
       if (resp.ok) {
-        const text = await resp.text();
-        const m = text.match(/"(Cg[A-Za-z0-9_%-]{16,})"/);
-        if (m && m[1]) {
-          cachedVisitorData = m[1];
+        const data = await resp.json();
+        const vd = data?.responseContext?.visitorData || '';
+        if (vd) {
+          cachedVisitorData = vd;
           visitorDataExpiresAt = now + 2 * 3600 * 1000;
           return cachedVisitorData;
         }
       }
     } catch (e) {
-      console.warn('visitorData fetch failed:', e);
+      console.warn('visitor_id endpoint failed:', e);
     }
+
+    // 2. Fallback: extract visitorData from YTMusic WEB_REMIX browse responseContext (also pure valid JSON)
+    try {
+      const resp = await nativeRequest('https://music.youtube.com/youtubei/v1/browse?prettyPrint=false', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+          'Origin': 'https://music.youtube.com'
+        },
+        data: {
+          context: WEB_REMIX_CTX,
+          browseId: 'FEmusic_home'
+        },
+        timeoutMs: 6000
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        const vd = data?.responseContext?.visitorData || '';
+        if (vd) {
+          cachedVisitorData = vd;
+          visitorDataExpiresAt = now + 2 * 3600 * 1000;
+          return cachedVisitorData;
+        }
+      }
+    } catch (e) {
+      console.warn('browse visitorData fallback failed:', e);
+    }
+
     return cachedVisitorData;
   }
 
   function buildPlayerClients(visitorData) {
     const visionUa = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15';
-    const list = [];
-
-    if (visitorData) {
-      list.push({
+    const list = [
+      {
         name: 'VISIONOS',
         headers: {
           'User-Agent': visionUa,
           'X-YouTube-Client-Name': '101',
           'X-YouTube-Client-Version': '1.02',
-          'X-Goog-Visitor-Id': visitorData
+          ...(visitorData ? { 'X-Goog-Visitor-Id': visitorData } : {})
         },
         client: {
           clientName: 'VISIONOS',
@@ -520,14 +561,32 @@
           userAgent: visionUa,
           osName: 'visionOS',
           osVersion: '26.5.23O471',
-          visitorData,
+          ...(visitorData ? { visitorData } : {}),
           hl: 'en',
           gl: 'US'
         }
-      });
-    }
-
-    list.push(
+      },
+      {
+        name: 'ANDROID_VR',
+        headers: {
+          'User-Agent': 'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+          'X-YouTube-Client-Name': '28',
+          'X-YouTube-Client-Version': '1.60.19',
+          ...(visitorData ? { 'X-Goog-Visitor-Id': visitorData } : {})
+        },
+        client: {
+          clientName: 'ANDROID_VR',
+          clientVersion: '1.60.19',
+          deviceMake: 'Oculus',
+          deviceModel: 'Quest 3',
+          osName: 'Android',
+          osVersion: '12L',
+          androidSdkVersion: 32,
+          ...(visitorData ? { visitorData } : {}),
+          hl: 'en',
+          gl: 'US'
+        }
+      },
       {
         name: 'IOS',
         headers: {
@@ -547,25 +606,8 @@
           hl: 'en',
           gl: 'US'
         }
-      },
-      {
-        name: 'ANDROID',
-        headers: {
-          'User-Agent': 'com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip',
-          'X-YouTube-Client-Name': '3',
-          'X-YouTube-Client-Version': '20.10.38',
-          ...(visitorData ? { 'X-Goog-Visitor-Id': visitorData } : {})
-        },
-        client: {
-          clientName: 'ANDROID',
-          clientVersion: '20.10.38',
-          androidSdkVersion: 35,
-          ...(visitorData ? { visitorData } : {}),
-          hl: 'en',
-          gl: 'US'
-        }
       }
-    );
+    ];
 
     return list;
   }
@@ -608,16 +650,17 @@
     const sd = playerData?.streamingData;
     if (!sd) return null;
     const adaptive = (sd.adaptiveFormats || []).filter(f => f.url && (!f.mimeType || f.mimeType.startsWith('audio/')));
-    // Prioritize native iOS audio/mp4 (AAC) first
+    // Prioritize native iOS audio/mp4 (AAC mp4a) first
     const mp4Audio = adaptive
       .filter(f => (f.mimeType || '').includes('audio/mp4'))
       .sort((a, b) => (b.averageBitrate || b.bitrate || 0) - (a.averageBitrate || a.bitrate || 0));
     if (mp4Audio.length > 0) return mp4Audio[0].url;
 
+    if (sd.hlsManifestUrl) return sd.hlsManifestUrl;
+
     const muxedMp4 = (sd.formats || []).filter(f => f.url && (f.mimeType || '').includes('video/mp4'));
     if (muxedMp4.length > 0) return muxedMp4[0].url;
 
-    if (sd.hlsManifestUrl) return sd.hlsManifestUrl;
     if (adaptive.length > 0) return adaptive[0].url;
     return null;
   }
@@ -625,17 +668,30 @@
   function pickBestVideoUrl(playerData) {
     const sd = playerData?.streamingData;
     if (!sd) return null;
-    const adaptiveVid = (sd.adaptiveFormats || []).filter(f =>
+    const allVidMp4 = (sd.adaptiveFormats || []).filter(f =>
       f.url && (f.mimeType || '').includes('video/mp4') && (f.height || 0) <= 720
     );
-    adaptiveVid.sort((a, b) => (b.height || 0) - (a.height || 0));
-    if (adaptiveVid.length > 0) return adaptiveVid[0].url;
+
+    // Strictly prefer H.264 (avc1) first — hardware-decoded on 100% of iPhones (av01 fails on pre-A17 iPhones!)
+    const h264Adaptive = allVidMp4
+      .filter(f => (f.mimeType || '').toLowerCase().includes('avc1'))
+      .sort((a, b) => (b.height || 0) - (a.height || 0));
+    if (h264Adaptive.length > 0) return h264Adaptive[0].url;
+
+    const muxedH264 = (sd.formats || [])
+      .filter(f => f.url && (f.mimeType || '').includes('video/mp4') && (f.mimeType || '').toLowerCase().includes('avc1'))
+      .sort((a, b) => (b.height || 0) - (a.height || 0));
+    if (muxedH264.length > 0) return muxedH264[0].url;
+
+    // Native Apple HLS manifest works on every iPhone even when adaptive MP4 is AV1-only
+    if (sd.hlsManifestUrl) return sd.hlsManifestUrl;
 
     const muxed = (sd.formats || []).filter(f => f.url && (f.mimeType || '').includes('video/mp4'));
     muxed.sort((a, b) => (b.height || 0) - (a.height || 0));
     if (muxed.length > 0) return muxed[0].url;
 
-    return sd.hlsManifestUrl || null;
+    allVidMp4.sort((a, b) => (b.height || 0) - (a.height || 0));
+    return allVidMp4.length > 0 ? allVidMp4[0].url : null;
   }
 
   async function resolveStream(videoId, title = '', artist = '', forceFresh = false) {
@@ -665,7 +721,8 @@
     }
 
     const streamUrl = pickBestAudioUrl(payload);
-    if (!streamUrl) {
+    const hlsUrl = payload?.streamingData?.hlsManifestUrl || '';
+    if (!streamUrl && !hlsUrl) {
       throw new Error('No playable iOS audio format found');
     }
 
@@ -673,7 +730,8 @@
     const dur = parseInt(vd.lengthSeconds, 10) || 0;
     const res = {
       id: targetId,
-      stream_url: streamUrl,
+      stream_url: streamUrl || hlsUrl,
+      hls_url: hlsUrl,
       title: vd.title || title || 'Unknown Title',
       artist: vd.author || artist || 'Unknown Artist',
       duration: dur,
@@ -685,6 +743,40 @@
     STREAM_CACHE.set(targetId, res);
     if (videoId) STREAM_CACHE.set(videoId, res);
     return res;
+  }
+
+  async function searchYouTubeWebVideos(query) {
+    const results = [];
+    try {
+      const ytResp = await nativeRequest('https://www.youtube.com/youtubei/v1/search?prettyPrint=false', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        data: {
+          context: { client: { clientName: 'WEB', clientVersion: '2.20250212.01.00', hl: 'en', gl: 'US' } },
+          query: query.trim()
+        },
+        timeoutMs: 8000
+      });
+      if (ytResp.ok) {
+        const ytData = await ytResp.json();
+        const secList = ytData?.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents || [];
+        for (const sec of secList) {
+          const items = sec?.itemSectionRenderer?.contents || [];
+          for (const entry of items) {
+            const vr = entry?.videoRenderer;
+            if (!vr || !vr.videoId) continue;
+            results.push({
+              id: vr.videoId,
+              title: vr.title?.runs?.map(r => r.text).join('') || '',
+              artist: vr.ownerText?.runs?.map(r => r.text).join('') || ''
+            });
+            if (results.length >= 6) break;
+          }
+          if (results.length >= 6) break;
+        }
+      }
+    } catch (_) {}
+    return results;
   }
 
   async function resolveMusicVideo(videoId, title = '', artist = '') {
@@ -716,12 +808,23 @@
 
     let mvId = null;
     if (cleanT || primaryArtist) {
-      // YTM Videos search param: EgWKAQIQAWoKEAMQBBAJEAoQBQ%3D%3D
-      const videoCandidates = await searchTracks(`${cleanT} ${primaryArtist}`.trim(), 'EgWKAQIQAWoKEAMQBBAJEAoQBQ%3D%3D');
+      // 1. YTM Videos search (matches PC music_engine.py)
+      const videoCandidates = await searchTracks(`${cleanT} ${primaryArtist}`.trim(), 'EgWKAQIQAWoKEAMQBBAJEAoQBQ==');
       for (const cand of videoCandidates) {
         if (cand.id && isValidCandidate(cand.title, cand.artist)) {
           mvId = cand.id;
           break;
+        }
+      }
+
+      // 2. Fallback: standard YouTube WEB search for "official music video" (matches PC fallback!)
+      if (!mvId) {
+        const ytCandidates = await searchYouTubeWebVideos(`${cleanT} ${primaryArtist} official music video`.trim());
+        for (const cand of ytCandidates) {
+          if (cand.id && isValidCandidate(cand.title, cand.artist)) {
+            mvId = cand.id;
+            break;
+          }
         }
       }
     }
@@ -743,7 +846,8 @@
     }
 
     const vUrl = pickBestVideoUrl(payload);
-    if (!vUrl) {
+    const hlsUrl = payload?.streamingData?.hlsManifestUrl || '';
+    if (!vUrl && !hlsUrl) {
       const miss = { found: false, expires_at: now + 600000 };
       VIDEO_CACHE.set(cacheKey, miss);
       return miss;
@@ -752,7 +856,8 @@
     const result = {
       found: true,
       mv_id: mvId,
-      stream_url: vUrl,
+      stream_url: vUrl || hlsUrl,
+      hls_url: hlsUrl,
       expires_at: now + CACHE_TTL_MS
     };
     VIDEO_CACHE.set(cacheKey, result);

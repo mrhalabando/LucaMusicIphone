@@ -248,8 +248,19 @@ class LyricsEngine {
       : 'none';
   }
 
+  syncImmediately() {
+    this.userScrollOverrideUntil = 0;
+    this.activeLineIndex = -2;
+    this.tick();
+    if (Math.abs(this.targetScrollY - this.currentScrollY) > 0.5) {
+      this.currentScrollY = this.targetScrollY;
+      this.container.style.transform = `translate3d(0, ${-this.currentScrollY.toFixed(2)}px, 0)`;
+    }
+  }
+
   tick() {
     if (!this.lineRecords.length || !this.audioElement) return;
+    if (!this.viewport || this.viewport.offsetParent === null) return;
 
     const currentTime = this.audioElement.currentTime;
     let currentIdx = -1;
