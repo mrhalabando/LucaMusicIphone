@@ -380,6 +380,8 @@ button svg {
 }
 
 .search-box::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+  appearance: none;
   display: none;
 }
 
@@ -2061,8 +2063,13 @@ button svg {
     flex: 1 1 0;
     min-height: 0;
     border-radius: 22px;
+    clip-path: inset(0 round 22px);
     padding: 16px 14px 20px;
     -webkit-overflow-scrolling: touch;
+  }
+
+  .content-area::-webkit-scrollbar-track {
+    margin-block: 22px;
   }
 
   .collection-header {
