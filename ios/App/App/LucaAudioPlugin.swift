@@ -166,6 +166,68 @@ final class LucaSpectrumAnalyzer {
     }
 }
 
+private struct LucaSoftClipState {
+    var targetBoostGain: Float = 1.0
+    var smoothedBoostGain: Float = 1.0
+}
+
+/// Zero-allocation, zero-pumping post-EQ loudness boost and soft-knee tanh saturator.
+private let lucaSoftClipRenderNotify: AURenderCallback = { (
+    inRefCon: UnsafeMutableRawPointer,
+    ioActionFlags: UnsafeMutablePointer<AudioUnitRenderActionFlags>,
+    inTimeStamp: UnsafePointer<AudioTimeStamp>,
+    inBusNumber: UInt32,
+    inNumberFrames: UInt32,
+    ioData: UnsafeMutablePointer<AudioBufferList>?
+) -> OSStatus in
+    guard inBusNumber == 0,
+          ioActionFlags.pointee.contains(.unitRenderAction_PostRender),
+          !ioActionFlags.pointee.contains(.unitRenderAction_PostRenderError),
+          let ablPtr = ioData else {
+        return noErr
+    }
+    let state = inRefCon.assumingMemoryBound(to: LucaSoftClipState.self)
+    let targetGain = state.pointee.targetBoostGain
+    let startGain = state.pointee.smoothedBoostGain
+    let frames = Int(inNumberFrames)
+    guard frames > 0 else { return noErr }
+
+    let knee: Float = 0.78
+    let ceiling: Float = 0.985
+    let headroom: Float = ceiling - knee
+    let invHeadroom: Float = 1.0 / headroom
+    let rampCoeff: Float = 0.004
+    let needsSmooth = fabsf(targetGain - startGain) > 0.0002
+
+    let buffers = UnsafeMutableAudioBufferListPointer(ablPtr)
+    var endGain = startGain
+    for buf in buffers {
+        guard let rawPtr = buf.mData else { continue }
+        let ch = max(1, Int(buf.mNumberChannels))
+        let totalSamples = min(frames * ch, Int(buf.mDataByteSize) / MemoryLayout<Float>.size)
+        let samples = rawPtr.assumingMemoryBound(to: Float.self)
+        var g = startGain
+        for i in 0..<totalSamples {
+            if needsSmooth && (ch == 1 || (i % ch) == 0) {
+                g += (targetGain - g) * rampCoeff
+            } else if !needsSmooth {
+                g = targetGain
+            }
+            let x = samples[i] * g
+            let ax = fabsf(x)
+            if ax > knee {
+                let shaped = knee + headroom * tanhf((ax - knee) * invHeadroom)
+                samples[i] = x >= 0.0 ? shaped : -shaped
+            } else if g != 1.0 {
+                samples[i] = x
+            }
+        }
+        endGain = g
+    }
+    state.pointee.smoothedBoostGain = needsSmooth ? endGain : targetGain
+    return noErr
+}
+
 // MARK: - Capacitor Native AVAudioEngine + 3-Band EQ + Varispeed + Disk Cache Plugin
 
 @objc(LucaAudioPlugin)
@@ -192,15 +254,14 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
     private let playerNode = AVAudioPlayerNode()
     private let varispeedNode = AVAudioUnitVarispeed()
     private let eqNode = AVAudioUnitEQ(numberOfBands: 3)
-    private let limiterNode = AVAudioUnitEffect(audioComponentDescription: AudioComponentDescription(
-        componentType: kAudioUnitType_Effect,
-        componentSubType: kAudioUnitSubType_PeakLimiter,
-        componentManufacturer: kAudioUnitManufacturer_Apple,
-        componentFlags: 0,
-        componentFlagsMask: 0
-    ))
     private let volumeBoostThreshold: Float = 0.77 // 100% / 130%
-    private let maxVolumeBoostDb: Float = 6.5      // ~130% clean perceived loudness through AUPeakLimiter
+    private let maxVolumeBoostDb: Float = 5.8      // ~130% clean perceived loudness via soft-knee saturation
+    private let softClipState: UnsafeMutablePointer<LucaSoftClipState> = {
+        let ptr = UnsafeMutablePointer<LucaSoftClipState>.allocate(capacity: 1)
+        ptr.initialize(to: LucaSoftClipState())
+        return ptr
+    }()
+    private var isSoftClipInstalled = false
     private let graphFormat = AVAudioFormat(standardFormatWithSampleRate: 44100.0, channels: 2)!
     private var isEngineConfigured = false
     private var isVisualizerTapInstalled = false
@@ -369,6 +430,16 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         teardownFallbackPlayer()
         playerNode.stop()
         engine.stop()
+        if isSoftClipInstalled {
+            AudioUnitRemoveRenderNotify(
+                eqNode.audioUnit,
+                lucaSoftClipRenderNotify,
+                UnsafeMutableRawPointer(softClipState)
+            )
+            isSoftClipInstalled = false
+        }
+        softClipState.deinitialize(count: 1)
+        softClipState.deallocate()
     }
 
     // MARK: - Persistent AVAudioEngine Graph Setup
@@ -380,7 +451,6 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         engine.attach(playerNode)
         engine.attach(varispeedNode)
         engine.attach(eqNode)
-        engine.attach(limiterNode)
 
         if eqNode.bands.count >= 3 {
             let bass = eqNode.bands[0]
@@ -406,15 +476,23 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
 
         varispeedNode.rate = playbackRate
 
-        // Connect Player -> Varispeed -> EQ -> PeakLimiter -> MainMixer using fixed graphFormat;
+        // Connect Player -> Varispeed -> EQ -> MainMixer using fixed graphFormat;
         // MainMixer -> Output remains auto-managed by CoreAudio across 44.1kHz <-> 48kHz hardware route changes.
         engine.connect(playerNode, to: varispeedNode, format: graphFormat)
         engine.connect(varispeedNode, to: eqNode, format: graphFormat)
-        engine.connect(eqNode, to: limiterNode, format: graphFormat)
-        engine.connect(limiterNode, to: engine.mainMixerNode, format: graphFormat)
+        engine.connect(eqNode, to: engine.mainMixerNode, format: graphFormat)
 
         engine.prepare()
-        configureLimiterDefaults()
+        if !isSoftClipInstalled {
+            let status = AudioUnitAddRenderNotify(
+                eqNode.audioUnit,
+                lucaSoftClipRenderNotify,
+                UnsafeMutableRawPointer(softClipState)
+            )
+            if status == noErr {
+                isSoftClipInstalled = true
+            }
+        }
         applyVolumeToOutput(updateHardware: false)
     }
 
@@ -447,7 +525,6 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
 
         configureAudioSession()
         ensureEngineRunning()
-        configureLimiterDefaults()
         applyVolumeToOutput(updateHardware: false)
         if visualizerActive {
             installVisualizerTapIfNeeded()
@@ -462,29 +539,7 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             eqNode.bands[2].gain = eqTreble
         }
         let maxBoost = max(0.0, max(eqBass, max(eqMid, eqTreble)))
-        eqNode.globalGain = -maxBoost * 0.35
-    }
-
-    private func setLimiterParameter(_ paramId: AudioUnitParameterID, value: Float) {
-        if let param = limiterNode.auAudioUnit.parameterTree?.parameter(withAddress: AUParameterAddress(paramId)) {
-            param.setValue(AUValue(value), originator: nil)
-        } else {
-            AudioUnitSetParameter(
-                limiterNode.audioUnit,
-                paramId,
-                kAudioUnitScope_Global,
-                AudioUnitElement(0),
-                AudioUnitParameterValue(value),
-                UInt32(0)
-            )
-        }
-    }
-
-    private func configureLimiterDefaults() {
-        // AUPeakLimiter parameter IDs: 0 = AttackTime (s), 1 = DecayTime (s), 2 = PreGain (dB)
-        setLimiterParameter(AudioUnitParameterID(0), value: 0.007)
-        setLimiterParameter(AudioUnitParameterID(1), value: 0.045)
-        setLimiterParameter(AudioUnitParameterID(2), value: 0.0)
+        eqNode.globalGain = -maxBoost * 0.25
     }
 
     private func installVisualizerTapIfNeeded() {
@@ -554,34 +609,32 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         let threshold = volumeBoostThreshold
         let quietEdge: Float = 0.14
         let gain: Float
-        let boostDb: Float
+        let boostGain: Float
         let targetHw: Float
 
         if v <= 0.005 {
             gain = 0.0
-            boostDb = 0.0
+            boostGain = 1.0
             targetHw = 0.06
         } else if v < quietEdge {
             // Smooth whisper-quiet bottom curve below the lowest physical iOS volume notch
             gain = Float(0.06 + (Double(v) / Double(quietEdge)) * 0.94)
-            boostDb = 0.0
+            boostGain = 1.0
             targetHw = max(0.06, min(1.0, v / threshold))
         } else if v <= threshold {
             gain = 1.0
-            boostDb = 0.0
+            boostGain = 1.0
             targetHw = max(0.06, min(1.0, v / threshold))
         } else {
-            // 100%..130% clean preamp loudness boost into AUPeakLimiter
+            // 100%..130% clean preamp loudness boost via zero-pumping soft-knee saturation
             let boostFrac = max(0.0, min(1.0, (v - threshold) / max(0.001, 1.0 - threshold)))
             gain = 1.0
-            boostDb = boostFrac * maxVolumeBoostDb
+            boostGain = powf(10.0, (boostFrac * maxVolumeBoostDb) / 20.0)
             targetHw = 1.0
         }
 
         engine.mainMixerNode.outputVolume = gain
-        if isEngineConfigured {
-            setLimiterParameter(AudioUnitParameterID(2), value: boostDb)
-        }
+        softClipState.pointee.targetBoostGain = boostGain
         if let fp = fallbackPlayer {
             fp.isMuted = gain <= 0.0001
             fp.volume = gain
