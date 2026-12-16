@@ -245,6 +245,11 @@ class App {
       this.queueToggleBtn.classList.toggle('active', !this.queueDrawer.classList.contains('hidden'));
     });
 
+    document.getElementById('queueCloseBtn')?.addEventListener('click', () => {
+      this.queueDrawer?.classList.add('hidden');
+      this.queueToggleBtn?.classList.remove('active');
+    });
+
     // Import desktop library JSON onto iPhone
     const importBtn = document.getElementById('importLibraryBtn');
     const importInput = document.getElementById('importLibraryInput');
@@ -562,7 +567,7 @@ class App {
       row.dataset.trackId = trackId;
       row.innerHTML = `
         <div class="row-index">${index + 1}</div>
-        <img src="${thumb}" class="row-thumb" loading="lazy" onerror="if(this.src!=='${ytDefaultThumb}'){this.src='${ytDefaultThumb}';}else{this.onerror=null;this.src='assets/logo.png';}">
+        <img src="${thumb}" referrerpolicy="no-referrer" class="row-thumb" loading="lazy" onerror="if(this.src!=='${ytDefaultThumb}'){this.src='${ytDefaultThumb}';}else{this.onerror=null;this.src='assets/logo.png';}">
         <div class="row-info">
           <div class="row-title">${track.title}</div>
           <div class="row-artist">${track.artist}</div>
@@ -645,8 +650,18 @@ class App {
 
       if (likes.length > 0 && this.likedBannerImg) {
         const firstId = likes[0].id || likes[0].video_id;
-        const thumb = likes[0].thumbnail || (firstId ? `https://i.ytimg.com/vi/${firstId}/hqdefault.jpg` : '');
+        const ytFallback = firstId ? `https://i.ytimg.com/vi/${firstId}/hqdefault.jpg` : '';
+        const thumb = likes[0].thumbnail || ytFallback;
         if (thumb && !thumb.includes('logo.png')) {
+          this.likedBannerImg.onerror = () => {
+            if (ytFallback && this.likedBannerImg.src !== ytFallback) {
+              this.likedBannerImg.src = ytFallback;
+            } else {
+              this.likedBannerImg.onerror = null;
+              this.likedBannerImg.style.display = 'none';
+              if (this.likedBannerPlaceholder) this.likedBannerPlaceholder.style.display = 'flex';
+            }
+          };
           this.likedBannerImg.src = thumb;
           this.likedBannerImg.style.display = 'block';
           if (this.likedBannerPlaceholder) this.likedBannerPlaceholder.style.display = 'none';
@@ -701,8 +716,18 @@ class App {
 
       if (history.length > 0 && this.historyBannerImg) {
         const firstId = history[0].id || history[0].video_id;
-        const thumb = history[0].thumbnail || (firstId ? `https://i.ytimg.com/vi/${firstId}/hqdefault.jpg` : '');
+        const ytFallback = firstId ? `https://i.ytimg.com/vi/${firstId}/hqdefault.jpg` : '';
+        const thumb = history[0].thumbnail || ytFallback;
         if (thumb && !thumb.includes('logo.png')) {
+          this.historyBannerImg.onerror = () => {
+            if (ytFallback && this.historyBannerImg.src !== ytFallback) {
+              this.historyBannerImg.src = ytFallback;
+            } else {
+              this.historyBannerImg.onerror = null;
+              this.historyBannerImg.style.display = 'none';
+              if (this.historyBannerPlaceholder) this.historyBannerPlaceholder.style.display = 'flex';
+            }
+          };
           this.historyBannerImg.src = thumb;
           this.historyBannerImg.style.display = 'block';
           if (this.historyBannerPlaceholder) this.historyBannerPlaceholder.style.display = 'none';

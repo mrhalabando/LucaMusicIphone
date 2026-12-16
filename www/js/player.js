@@ -44,6 +44,8 @@ class MusicPlayer {
     this.appRoot = document.getElementById('app');
     this.miniplayerBtn = document.getElementById('miniplayerBtn');
     this.videoBgBtn = document.getElementById('videoBgBtn');
+    this.artBackdropWrap = document.getElementById('artBackdropWrap');
+    this.bgArtImg = document.getElementById('bgArtImg');
     this.videoBackdropWrap = document.getElementById('videoBackdropWrap');
     this.bgMusicVideo = document.getElementById('bgMusicVideo');
 
@@ -862,6 +864,14 @@ class MusicPlayer {
       this.drawerArt.style.display = 'block';
       this.drawerArt.src = thumbSrc;
       if (drawerPlaceholder) drawerPlaceholder.style.display = 'none';
+
+      if (this.bgArtImg && this.artBackdropWrap) {
+        this.bgArtImg.onerror = () => {
+          if (this.bgArtImg.src !== ytDefaultThumb) this.bgArtImg.src = ytDefaultThumb;
+        };
+        this.bgArtImg.src = thumbSrc;
+        this.artBackdropWrap.classList.add('active');
+      }
     } else {
       this.playerThumb.style.display = 'none';
       if (playerPlaceholder) playerPlaceholder.style.display = 'inline-flex';
@@ -923,7 +933,7 @@ class MusicPlayer {
       const item = document.createElement('div');
       item.className = `queue-item ${isCurrent ? 'active' : ''}`;
       item.innerHTML = `
-        <img src="${thumbSrc}" class="queue-item-thumb" onerror="if(this.src!=='${ytDefaultThumb}'){this.src='${ytDefaultThumb}';}">
+        <img src="${thumbSrc}" referrerpolicy="no-referrer" class="queue-item-thumb" onerror="if(this.src!=='${ytDefaultThumb}'){this.src='${ytDefaultThumb}';}">
         <div class="queue-item-details">
           <div class="queue-item-title">${track.title}</div>
           <div class="queue-item-artist">${track.artist}</div>

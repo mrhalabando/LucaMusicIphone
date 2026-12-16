@@ -14,6 +14,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         } catch {
             print("Failed to configure AVAudioSession:", error)
         }
+        application.beginReceivingRemoteControlEvents()
         return true
     }
 
@@ -38,7 +39,9 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         guard let windowScene = scene as? UIWindowScene else { return }
         let window = UIWindow(windowScene: windowScene)
         window.backgroundColor = UIColor(red: 12.0/255.0, green: 13.0/255.0, blue: 17.0/255.0, alpha: 1.0)
-        window.rootViewController = CAPBridgeViewController()
+        let vc = CAPBridgeViewController()
+        vc.statusBarStyle = .lightContent
+        window.rootViewController = vc
         self.window = window
         if let appDelegate = UIApplication.shared.delegate as? AppDelegate {
             appDelegate.window = window

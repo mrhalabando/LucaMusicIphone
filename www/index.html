@@ -13,6 +13,11 @@
 </head>
 <body>
   <div id="app">
+    <!-- Ambient Blurred Album Artwork Layer (Liquid Glass Translucency) -->
+    <div class="art-backdrop-wrap" id="artBackdropWrap" aria-hidden="true">
+      <img id="bgArtImg" class="bg-art-img" referrerpolicy="no-referrer" alt="">
+    </div>
+
     <!-- Blurred Music Video Background Layer -->
     <div class="video-backdrop-wrap" id="videoBackdropWrap" aria-hidden="true">
       <video id="bgMusicVideo" class="bg-music-video" muted playsinline webkit-playsinline loop preload="auto"></video>
@@ -56,7 +61,7 @@
               <circle cx="11" cy="11" r="7"/>
               <path d="m16.2 16.2 4.3 4.3"/>
             </svg>
-            <input type="search" id="searchInput" class="search-box" placeholder="Search songs, artists, or YouTube links..." autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="search" aria-label="Search songs and artists">
+            <input type="search" id="searchInput" class="search-box" placeholder="Search songs, artists, or links..." autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="search" aria-label="Search songs and artists">
             <button id="searchClearBtn" class="search-clear-btn" type="button" style="display:none;">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M17 7 7 17M7 7l10 10"/>
@@ -114,7 +119,7 @@
         <section id="likedView" class="view-panel active">
           <div class="collection-header">
             <div class="collection-cover-box" id="likedBannerArtBox">
-              <img id="likedBannerImg" src="" alt="" class="collection-cover-img" style="display:none;">
+              <img id="likedBannerImg" src="" alt="" referrerpolicy="no-referrer" class="collection-cover-img" style="display:none;">
               <div id="likedBannerPlaceholder" class="collection-cover-icon">
                 <svg viewBox="0 0 24 24" fill="currentColor">
                   <path d="M12 20.4s-7.5-4.7-7.5-10.3A4.4 4.4 0 0 1 12 7.1a4.4 4.4 0 0 1 7.5 3c0 5.6-7.5 10.3-7.5 10.3Z"/>
@@ -162,7 +167,7 @@
         <section id="historyView" class="view-panel" style="display:none;">
           <div class="collection-header">
             <div class="collection-cover-box" id="historyBannerArtBox">
-              <img id="historyBannerImg" src="" alt="" class="collection-cover-img" style="display:none;">
+              <img id="historyBannerImg" src="" alt="" referrerpolicy="no-referrer" class="collection-cover-img" style="display:none;">
               <div id="historyBannerPlaceholder" class="collection-cover-icon">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
                   <circle cx="12" cy="12" r="8.5"/>
@@ -247,11 +252,16 @@
         <div class="queue-drawer-inner">
           <div class="queue-top">
             <h2>Now Playing</h2>
+            <button id="queueCloseBtn" class="queue-close-btn" type="button" aria-label="Close queue">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                <path d="m7 7 10 10M17 7 7 17"/>
+              </svg>
+            </button>
           </div>
 
           <div class="now-playing-card">
             <div class="queue-art-wrapper" id="drawerArtWrapper">
-              <img id="drawerAlbumArt" src="" alt="Album art" class="queue-art" style="display:none;">
+              <img id="drawerAlbumArt" src="" alt="Album art" referrerpolicy="no-referrer" class="queue-art" style="display:none;">
               <div id="drawerPlaceholder" class="art-placeholder">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
                   <path d="M9 18V5l12-2v13"/>
@@ -291,7 +301,7 @@
       <!-- Track Info Pill -->
       <div class="player-track-info">
         <div class="player-thumb-wrapper" id="playerThumbWrapper">
-          <img id="playerThumb" src="" alt="Track art" class="player-thumb" style="display:none;">
+          <img id="playerThumb" src="" alt="Track art" referrerpolicy="no-referrer" class="player-thumb" style="display:none;">
           <div id="playerPlaceholder" class="thumb-placeholder">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
               <path d="M9 18V5l12-2v13"/>

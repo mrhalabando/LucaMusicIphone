@@ -44,6 +44,8 @@
       let best = thumbnails[thumbnails.length - 1]?.url || '';
       if (best) {
         if (best.startsWith('//')) best = 'https:' + best;
+        // Upgrade tiny 60x60 / 120x120 YTMusic thumbnails to crisp Retina 300x300
+        best = best.replace(/=w\d+-h\d+-[^&?]+$/, '=w300-h300-l90-rj');
         return best;
       }
     }
@@ -74,34 +76,47 @@
   }
 
   // Native HTTP wrapper via CapacitorHttp so WKWebView never blocks cross-origin YouTube/LRCLIB calls
+  // and never strips User-Agent / Origin / Referer headers on iOS.
   async function nativeRequest(url, options = {}) {
-    const capHttp = window.Capacitor?.Plugins?.CapacitorHttp;
+    const cap = window.Capacitor;
     const method = (options.method || 'GET').toUpperCase();
-    const headers = options.headers || {};
+    const headers = { ...(options.headers || {}) };
+    const bodyString = options.data !== undefined
+      ? (typeof options.data === 'string' ? options.data : JSON.stringify(options.data))
+      : undefined;
 
+    const reqPayload = {
+      url,
+      method,
+      headers,
+      connectTimeout: options.timeoutMs || 10000,
+      readTimeout: options.timeoutMs || 12000
+    };
+    if (bodyString !== undefined) {
+      reqPayload.data = bodyString;
+    }
+
+    const wrapCapResponse = (res) => ({
+      ok: res.status >= 200 && res.status < 300,
+      status: res.status,
+      json: async () => (typeof res.data === 'string' ? JSON.parse(res.data) : res.data),
+      text: async () => (typeof res.data === 'string' ? res.data : JSON.stringify(res.data))
+    });
+
+    if (cap && typeof cap.nativePromise === 'function' && cap.isNativePlatform?.()) {
+      const res = await cap.nativePromise('CapacitorHttp', 'request', reqPayload);
+      return wrapCapResponse(res);
+    }
+
+    const capHttp = cap?.Plugins?.CapacitorHttp;
     if (capHttp && typeof capHttp.request === 'function') {
-      const reqPayload = {
-        url,
-        method,
-        headers,
-        connectTimeout: options.timeoutMs || 10000,
-        readTimeout: options.timeoutMs || 12000
-      };
-      if (options.data !== undefined) {
-        reqPayload.data = options.data;
-      }
       const res = await capHttp.request(reqPayload);
-      return {
-        ok: res.status >= 200 && res.status < 300,
-        status: res.status,
-        json: async () => (typeof res.data === 'string' ? JSON.parse(res.data) : res.data),
-        text: async () => (typeof res.data === 'string' ? res.data : JSON.stringify(res.data))
-      };
+      return wrapCapResponse(res);
     }
 
     const fetchOpts = { method, headers };
-    if (options.data !== undefined) {
-      fetchOpts.body = typeof options.data === 'string' ? options.data : JSON.stringify(options.data);
+    if (bodyString !== undefined) {
+      fetchOpts.body = bodyString;
     }
     const resp = await rawFetch(url, fetchOpts);
     return {
@@ -404,45 +419,114 @@
 
   // =========================================================================
   // Direct YouTube CDN Audio (.m4a) & Music Video (.mp4) Extraction
+  // Uses VISIONOS + fresh visitorData (returns HTTP 200/206 on full & Range: 0-
+  // requests without PO-token 403s), with IOS & ANDROID fallbacks.
   // =========================================================================
-  const PLAYER_CLIENTS = [
-    {
-      name: 'IOS',
-      headers: {
-        'User-Agent': 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
-        'X-YouTube-Client-Name': '5',
-        'X-YouTube-Client-Version': '20.10.4'
-      },
-      client: {
-        clientName: 'IOS',
-        clientVersion: '20.10.4',
-        deviceMake: 'Apple',
-        deviceModel: 'iPhone16,2',
-        osName: 'iPhone',
-        osVersion: '18.3.2.22D82',
-        hl: 'en',
-        gl: 'US'
-      }
-    },
-    {
-      name: 'ANDROID',
-      headers: {
-        'User-Agent': 'com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip',
-        'X-YouTube-Client-Name': '3',
-        'X-YouTube-Client-Version': '20.10.38'
-      },
-      client: {
-        clientName: 'ANDROID',
-        clientVersion: '20.10.38',
-        androidSdkVersion: 35,
-        hl: 'en',
-        gl: 'US'
-      }
-    }
-  ];
+  let cachedVisitorData = '';
+  let visitorDataExpiresAt = 0;
 
-  async function fetchPlayerPayload(videoId) {
-    for (const profile of PLAYER_CLIENTS) {
+  async function getVisitorData(forceRefresh = false) {
+    const now = Date.now();
+    if (!forceRefresh && cachedVisitorData && visitorDataExpiresAt > now) {
+      return cachedVisitorData;
+    }
+    try {
+      const resp = await nativeRequest('https://www.youtube.com/sw.js_data', {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15'
+        },
+        timeoutMs: 6000
+      });
+      if (resp.ok) {
+        const text = await resp.text();
+        const m = text.match(/"(Cg[A-Za-z0-9_%-]{16,})"/);
+        if (m && m[1]) {
+          cachedVisitorData = m[1];
+          visitorDataExpiresAt = now + 2 * 3600 * 1000;
+          return cachedVisitorData;
+        }
+      }
+    } catch (e) {
+      console.warn('visitorData fetch failed:', e);
+    }
+    return cachedVisitorData;
+  }
+
+  function buildPlayerClients(visitorData) {
+    const visionUa = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15';
+    const list = [];
+
+    if (visitorData) {
+      list.push({
+        name: 'VISIONOS',
+        headers: {
+          'User-Agent': visionUa,
+          'X-YouTube-Client-Name': '101',
+          'X-YouTube-Client-Version': '1.02',
+          'X-Goog-Visitor-Id': visitorData
+        },
+        client: {
+          clientName: 'VISIONOS',
+          clientVersion: '1.02',
+          deviceMake: 'Apple',
+          deviceModel: 'RealityDevice17,1',
+          userAgent: visionUa,
+          osName: 'visionOS',
+          osVersion: '26.5.23O471',
+          visitorData,
+          hl: 'en',
+          gl: 'US'
+        }
+      });
+    }
+
+    list.push(
+      {
+        name: 'IOS',
+        headers: {
+          'User-Agent': 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
+          'X-YouTube-Client-Name': '5',
+          'X-YouTube-Client-Version': '20.10.4',
+          ...(visitorData ? { 'X-Goog-Visitor-Id': visitorData } : {})
+        },
+        client: {
+          clientName: 'IOS',
+          clientVersion: '20.10.4',
+          deviceMake: 'Apple',
+          deviceModel: 'iPhone16,2',
+          osName: 'iPhone',
+          osVersion: '18.3.2.22D82',
+          ...(visitorData ? { visitorData } : {}),
+          hl: 'en',
+          gl: 'US'
+        }
+      },
+      {
+        name: 'ANDROID',
+        headers: {
+          'User-Agent': 'com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip',
+          'X-YouTube-Client-Name': '3',
+          'X-YouTube-Client-Version': '20.10.38',
+          ...(visitorData ? { 'X-Goog-Visitor-Id': visitorData } : {})
+        },
+        client: {
+          clientName: 'ANDROID',
+          clientVersion: '20.10.38',
+          androidSdkVersion: 35,
+          ...(visitorData ? { visitorData } : {}),
+          hl: 'en',
+          gl: 'US'
+        }
+      }
+    );
+
+    return list;
+  }
+
+  async function fetchPlayerPayload(videoId, retryFreshVisitor = true) {
+    const vd = await getVisitorData(false);
+    const profiles = buildPlayerClients(vd);
+    for (const profile of profiles) {
       try {
         const resp = await nativeRequest('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
           method: 'POST',
@@ -463,6 +547,10 @@
         const sd = data?.streamingData;
         if (data?.playabilityStatus?.status === 'OK' && sd && (sd.adaptiveFormats?.length || sd.formats?.length || sd.hlsManifestUrl)) {
           return data;
+        }
+        if (profile.name === 'VISIONOS' && retryFreshVisitor && data?.playabilityStatus?.status === 'LOGIN_REQUIRED') {
+          await getVisitorData(true);
+          return fetchPlayerPayload(videoId, false);
         }
       } catch (_) {}
     }
