@@ -126,6 +126,24 @@ class App {
     this.likedBannerImg = document.getElementById('likedBannerImg');
     this.likedBannerPlaceholder = document.getElementById('likedBannerPlaceholder');
 
+    // Cloud Sync Modal
+    this.cloudSyncBtn = document.getElementById('cloudSyncBtn');
+    this.cloudSyncBtnLabel = document.getElementById('cloudSyncBtnLabel');
+    this.syncModalBackdrop = document.getElementById('syncModalBackdrop');
+    this.syncModalCloseBtn = document.getElementById('syncModalCloseBtn');
+    this.syncStatusPill = document.getElementById('syncStatusPill');
+    this.syncMetaRow = document.getElementById('syncMetaRow');
+    this.syncMetaText = document.getElementById('syncMetaText');
+    this.syncTokenInput = document.getElementById('syncTokenInput');
+    this.syncErrorMsg = document.getElementById('syncErrorMsg');
+    this.syncSaveBtn = document.getElementById('syncSaveBtn');
+    this.syncNowBtn = document.getElementById('syncNowBtn');
+    this.syncDisconnectBtn = document.getElementById('syncDisconnectBtn');
+    this.syncConfigured = false;
+    this.syncBusy = false;
+    this.syncLastAt = null;
+    this.syncGistId = '';
+
     // History View
     this.historySongsStats = document.getElementById('historySongsStats');
     this.historySongsList = document.getElementById('historySongsList');
@@ -264,6 +282,9 @@ class App {
           await this.updateLikedCount();
           await this.loadLikedSongs();
           this.showToast(`Imported ${res?.added || 0} songs (${res?.total || 0} total)`);
+          if (this.syncConfigured) {
+            this.runCloudSync({ silent: true });
+          }
         } catch (err) {
           this.showToast('Invalid library file');
         } finally {
@@ -271,6 +292,30 @@ class App {
         }
       });
     }
+
+    // Cloud Sync modal controls
+    this.cloudSyncBtn?.addEventListener('click', () => this.openSyncModal());
+    this.syncModalCloseBtn?.addEventListener('click', () => this.closeSyncModal());
+    this.syncModalBackdrop?.addEventListener('click', (e) => {
+      if (e.target === this.syncModalBackdrop) this.closeSyncModal();
+    });
+    this.syncSaveBtn?.addEventListener('click', () => this.handleSyncSave());
+    this.syncNowBtn?.addEventListener('click', () => this.runCloudSync({ silent: false }));
+    this.syncDisconnectBtn?.addEventListener('click', () => this.handleSyncDisconnect());
+    this.syncTokenInput?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') this.handleSyncSave();
+    });
+
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && this.syncConfigured && !this.syncBusy) {
+        this.runCloudSync({ silent: true });
+      }
+    });
+    window.addEventListener('pageshow', () => {
+      if (this.syncConfigured && !this.syncBusy) {
+        this.runCloudSync({ silent: true });
+      }
+    });
   }
 
   updateSearchClearState() {
@@ -328,6 +373,192 @@ class App {
   async loadInitialData() {
     await this.updateLikedCount();
     await this.loadLikedSongs();
+    await this.initCloudSync();
+  }
+
+  async initCloudSync() {
+    await this.refreshSyncStatus();
+    if (this.syncConfigured) {
+      this.runCloudSync({ silent: true });
+    }
+    if (!this.syncInterval) {
+      this.syncInterval = setInterval(() => {
+        if (this.syncConfigured && !this.syncBusy && !document.hidden) {
+          this.runCloudSync({ silent: true });
+        }
+      }, 90000);
+    }
+  }
+
+  formatRelativeSyncTime(tsSeconds) {
+    if (!tsSeconds) return 'Not synced yet';
+    const diff = Math.max(0, Math.floor(Date.now() / 1000 - tsSeconds));
+    if (diff < 15) return 'Synced just now';
+    if (diff < 60) return `Synced ${diff}s ago`;
+    const mins = Math.floor(diff / 60);
+    if (mins < 60) return `Synced ${mins}m ago`;
+    const hrs = Math.floor(mins / 60);
+    if (hrs < 24) return `Synced ${hrs}h ago`;
+    return `Synced ${Math.floor(hrs / 24)}d ago`;
+  }
+
+  updateSyncUI() {
+    if (this.cloudSyncBtn) {
+      this.cloudSyncBtn.classList.toggle('connected', this.syncConfigured);
+      this.cloudSyncBtn.classList.toggle('syncing', this.syncBusy);
+    }
+    if (this.cloudSyncBtnLabel) {
+      this.cloudSyncBtnLabel.textContent = this.syncBusy ? 'Syncing' : 'Sync';
+    }
+    if (this.syncStatusPill) {
+      this.syncStatusPill.textContent = this.syncBusy
+        ? 'Syncing...'
+        : (this.syncConfigured ? 'Connected' : 'Not connected');
+      this.syncStatusPill.classList.toggle('connected', this.syncConfigured);
+    }
+    if (this.syncMetaRow && this.syncMetaText) {
+      if (this.syncConfigured) {
+        const shortId = this.syncGistId ? ` - Gist ${this.syncGistId.slice(0, 8)}` : '';
+        this.syncMetaText.textContent = `${this.formatRelativeSyncTime(this.syncLastAt)}${shortId}`;
+        this.syncMetaRow.style.display = 'block';
+      } else {
+        this.syncMetaRow.style.display = 'none';
+      }
+    }
+    if (this.syncSaveBtn) {
+      this.syncSaveBtn.textContent = this.syncConfigured ? 'Update Token' : 'Connect & Sync';
+      this.syncSaveBtn.disabled = this.syncBusy;
+    }
+    if (this.syncNowBtn) {
+      this.syncNowBtn.style.display = this.syncConfigured ? 'inline-flex' : 'none';
+      this.syncNowBtn.disabled = this.syncBusy;
+    }
+    if (this.syncDisconnectBtn) {
+      this.syncDisconnectBtn.style.display = this.syncConfigured ? 'inline-flex' : 'none';
+      this.syncDisconnectBtn.disabled = this.syncBusy;
+    }
+    if (this.syncTokenInput) {
+      this.syncTokenInput.placeholder = this.syncConfigured
+        ? 'Token saved (paste new token to replace)'
+        : 'ghp_... or github_pat_...';
+    }
+  }
+
+  async refreshSyncStatus() {
+    try {
+      const resp = await fetch('/api/sync/status');
+      if (!resp.ok) return;
+      const data = await resp.json();
+      this.syncConfigured = Boolean(data.configured);
+      this.syncGistId = data.gist_id || '';
+      this.syncLastAt = data.last_sync_at || null;
+      this.updateSyncUI();
+    } catch (e) {}
+  }
+
+  openSyncModal() {
+    if (!this.syncModalBackdrop) return;
+    if (this.syncErrorMsg) {
+      this.syncErrorMsg.style.display = 'none';
+      this.syncErrorMsg.textContent = '';
+    }
+    if (this.syncTokenInput) this.syncTokenInput.value = '';
+    this.syncModalBackdrop.classList.remove('hidden');
+    this.refreshSyncStatus();
+  }
+
+  closeSyncModal() {
+    if (!this.syncModalBackdrop) return;
+    this.syncModalBackdrop.classList.add('hidden');
+  }
+
+  async handleSyncSave() {
+    const token = (this.syncTokenInput?.value || '').trim();
+    if (!token) {
+      if (this.syncConfigured) {
+        return this.runCloudSync({ silent: false });
+      }
+      if (this.syncErrorMsg) {
+        this.syncErrorMsg.textContent = 'Paste a GitHub token with the gist scope first.';
+        this.syncErrorMsg.style.display = 'block';
+      }
+      return;
+    }
+    await this.runCloudSync({ silent: false, token });
+  }
+
+  async runCloudSync({ silent = false, token = null } = {}) {
+    if (this.syncBusy) return;
+    this.syncBusy = true;
+    if (this.syncErrorMsg) {
+      this.syncErrorMsg.style.display = 'none';
+      this.syncErrorMsg.textContent = '';
+    }
+    this.updateSyncUI();
+    try {
+      const endpoint = token ? '/api/sync/config' : '/api/sync/now';
+      const opts = token
+        ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token }) }
+        : { method: 'POST' };
+      const resp = await fetch(endpoint, opts);
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) {
+        const msg = data.detail || data.error || 'Sync failed';
+        if (!silent) {
+          if (this.syncErrorMsg) {
+            this.syncErrorMsg.textContent = msg;
+            this.syncErrorMsg.style.display = 'block';
+          }
+          this.showToast(msg);
+        }
+        return;
+      }
+
+      const prevCount = this.likedTracks.length;
+      this.syncConfigured = true;
+      this.syncGistId = data.gist_id || this.syncGistId;
+      this.syncLastAt = data.last_sync_at || Math.floor(Date.now() / 1000);
+      if (this.syncTokenInput && token) this.syncTokenInput.value = '';
+
+      await this.updateLikedCount();
+      if (!silent || prevCount !== data.count || this.currentView === 'liked') {
+        await this.loadLikedSongs();
+      }
+      if (this.player?.currentTrack && typeof this.player.checkIfLiked === 'function') {
+        this.player.checkIfLiked(this.player.currentTrack.id || this.player.currentTrack.video_id);
+      }
+
+      if (!silent) {
+        this.showToast(`Synced ${data.count} liked song${data.count === 1 ? '' : 's'}`);
+      }
+    } catch (e) {
+      if (!silent) {
+        const msg = 'Could not reach GitHub Gist. Check your connection.';
+        if (this.syncErrorMsg) {
+          this.syncErrorMsg.textContent = msg;
+          this.syncErrorMsg.style.display = 'block';
+        }
+        this.showToast(msg);
+      }
+    } finally {
+      this.syncBusy = false;
+      this.updateSyncUI();
+    }
+  }
+
+  async handleSyncDisconnect() {
+    if (this.syncBusy) return;
+    try {
+      await fetch('/api/sync/disconnect', { method: 'POST' });
+      this.syncConfigured = false;
+      this.syncGistId = '';
+      this.syncLastAt = null;
+      if (this.syncTokenInput) this.syncTokenInput.value = '';
+      this.updateSyncUI();
+      this.showToast('Cloud sync disconnected');
+    } catch (e) {
+      this.showToast('Failed to disconnect cloud sync');
+    }
   }
 
   switchView(viewName, recordHistory = true) {

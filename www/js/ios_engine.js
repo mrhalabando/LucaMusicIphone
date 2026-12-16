@@ -12,8 +12,16 @@
   const STORAGE_KEYS = {
     LIKES: 'lucamusic_ios_likes_v1',
     HISTORY: 'lucamusic_ios_history_v1',
-    SETTINGS: 'lucamusic_ios_settings_v1'
+    SETTINGS: 'lucamusic_ios_settings_v1',
+    DELETED_LIKES: 'lucamusic_ios_deleted_likes_v1',
+    SYNC_TOKEN: 'lucamusic_ios_gist_token_v1',
+    SYNC_GIST_ID: 'lucamusic_ios_gist_id_v1',
+    LAST_SYNC_AT: 'lucamusic_ios_last_sync_at_v1'
   };
+
+  const SYNC_FILENAME = 'lucamusic_sync.json';
+  const GIST_DESCRIPTION = 'LucaMusic Private Cloud Sync (Liked Songs)';
+  const GITHUB_API = 'https://api.github.com';
 
   function safeJsonParse(str, fallback) {
     try {
@@ -62,16 +70,19 @@
       thumb = `https://i.ytimg.com/vi/${vId}/hqdefault.jpg`;
     }
     const dur = Math.max(0, parseInt(track.duration, 10) || parseDurationStr(track.duration_formatted));
+    const parsedAdded = Number(track.added_at);
+    const addedAt = Number.isFinite(parsedAdded) && parsedAdded > 0 ? parsedAdded : (Date.now() / 1000);
     return {
-      id: vId,
-      video_id: vId,
-      title: track.title || 'Unknown Title',
-      artist: track.artist || 'Unknown Artist',
-      album: track.album || '',
+      id: String(vId),
+      video_id: String(vId),
+      title: String(track.title || 'Unknown Title'),
+      artist: String(track.artist || 'Unknown Artist'),
+      album: String(track.album || ''),
       duration: dur,
-      duration_formatted: track.duration_formatted || formatDuration(dur),
+      duration_formatted: String(track.duration_formatted || formatDuration(dur)),
       thumbnail: thumb,
-      thumbnail_url: thumb
+      thumbnail_url: thumb,
+      added_at: addedAt
     };
   }
 
@@ -143,6 +154,38 @@
     return getLikes().some(t => (t.id || t.video_id) === videoId);
   }
 
+  function getDeletedLikes() {
+    const raw = safeJsonParse(localStorage.getItem(STORAGE_KEYS.DELETED_LIKES), {});
+    const out = {};
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      for (const [k, v] of Object.entries(raw)) {
+        const ts = Number(v);
+        if (Number.isFinite(ts) && ts > 0) out[String(k)] = ts;
+      }
+    }
+    return out;
+  }
+
+  function saveDeletedLikes(map) {
+    localStorage.setItem(STORAGE_KEYS.DELETED_LIKES, JSON.stringify(map || {}));
+  }
+
+  function recordLikeTombstone(videoId) {
+    if (!videoId) return;
+    const deleted = getDeletedLikes();
+    deleted[String(videoId)] = Date.now() / 1000;
+    saveDeletedLikes(deleted);
+  }
+
+  function clearLikeTombstone(videoId) {
+    if (!videoId) return;
+    const deleted = getDeletedLikes();
+    if (String(videoId) in deleted) {
+      delete deleted[String(videoId)];
+      saveDeletedLikes(deleted);
+    }
+  }
+
   function addLike(track) {
     const norm = normalizeTrack(track);
     if (!norm) return false;
@@ -150,12 +193,16 @@
     const list = getLikes().filter(t => (t.id || t.video_id) !== norm.id);
     list.unshift(norm);
     saveLikes(list);
+    clearLikeTombstone(norm.id);
+    scheduleBackgroundSync(1500);
     return true;
   }
 
   function removeLike(videoId) {
     const list = getLikes().filter(t => (t.id || t.video_id) !== videoId);
     saveLikes(list);
+    recordLikeTombstone(videoId);
+    scheduleBackgroundSync(1500);
     return true;
   }
 
@@ -877,6 +924,288 @@
   }
 
   // =========================================================================
+  // Two-Way Private GitHub Gist Cloud Sync (Matches Desktop app/sync_engine.py)
+  // =========================================================================
+  let activeSyncPromise = null;
+  let syncDebounceTimer = null;
+
+  function getSyncToken() {
+    return (localStorage.getItem(STORAGE_KEYS.SYNC_TOKEN) || '').trim();
+  }
+
+  function getSyncGistId() {
+    return (localStorage.getItem(STORAGE_KEYS.SYNC_GIST_ID) || '').trim();
+  }
+
+  function getLastSyncAt() {
+    const raw = localStorage.getItem(STORAGE_KEYS.LAST_SYNC_AT);
+    const num = Number(raw);
+    return Number.isFinite(num) && num > 0 ? num : null;
+  }
+
+  function getSyncStatus() {
+    return {
+      configured: Boolean(getSyncToken()),
+      gist_id: getSyncGistId(),
+      last_sync_at: getLastSyncAt(),
+      local_count: getLikes().length
+    };
+  }
+
+  function githubHeaders(token, includeJson = false) {
+    const h = {
+      'Authorization': `Bearer ${String(token || '').trim()}`,
+      'Accept': 'application/vnd.github+json',
+      'X-GitHub-Api-Version': '2022-11-28',
+      'User-Agent': 'LucaMusic-Sync/1.0'
+    };
+    if (includeJson) h['Content-Type'] = 'application/json';
+    return h;
+  }
+
+  function cleanDeletedMap(raw) {
+    const out = {};
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      for (const [k, v] of Object.entries(raw)) {
+        const ts = Number(v);
+        if (Number.isFinite(ts) && ts > 0) out[String(k)] = ts;
+      }
+    }
+    return out;
+  }
+
+  function mergeLibraries(localLikes, localDeleted, remoteLikes, remoteDeleted) {
+    const localMap = new Map();
+    for (const item of (localLikes || [])) {
+      const n = normalizeTrack(item);
+      if (n) localMap.set(n.id, n);
+    }
+
+    const remoteMap = new Map();
+    for (const item of (remoteLikes || [])) {
+      const n = normalizeTrack(item);
+      if (n) remoteMap.set(n.id, n);
+    }
+
+    const lDel = cleanDeletedMap(localDeleted);
+    const rDel = cleanDeletedMap(remoteDeleted);
+    let mergedDeleted = {};
+    const allDelIds = new Set([...Object.keys(lDel), ...Object.keys(rDel)]);
+    for (const vid of allDelIds) {
+      mergedDeleted[vid] = Math.max(lDel[vid] || 0, rDel[vid] || 0);
+    }
+
+    const mergedLikes = [];
+    const allIds = new Set([...localMap.keys(), ...remoteMap.keys()]);
+    for (const vid of allIds) {
+      const lItem = localMap.get(vid);
+      const rItem = remoteMap.get(vid);
+      const lTs = lItem ? Number(lItem.added_at || 0) : 0;
+      const rTs = rItem ? Number(rItem.added_at || 0) : 0;
+      const best = lTs >= rTs ? lItem : rItem;
+      const bestTs = Math.max(lTs, rTs);
+      const delTs = mergedDeleted[vid] || 0;
+
+      if (best && bestTs > delTs) {
+        best.added_at = bestTs;
+        mergedLikes.push(best);
+        if (vid in mergedDeleted && bestTs > delTs) {
+          delete mergedDeleted[vid];
+        }
+      }
+    }
+
+    mergedLikes.sort((a, b) => (b.added_at || 0) - (a.added_at || 0));
+
+    const delEntries = Object.entries(mergedDeleted);
+    if (delEntries.length > 500) {
+      delEntries.sort((a, b) => b[1] - a[1]);
+      mergedDeleted = Object.fromEntries(delEntries.slice(0, 500));
+    }
+
+    return { mergedLikes, mergedDeleted };
+  }
+
+  async function findExistingGist(token) {
+    const resp = await nativeRequest(`${GITHUB_API}/gists?per_page=100`, {
+      method: 'GET',
+      headers: githubHeaders(token),
+      timeoutMs: 12000
+    });
+    if (resp.status === 401) {
+      throw new Error("Invalid GitHub token (unauthorized). Make sure it has the 'gist' scope.");
+    }
+    if (!resp.ok) {
+      throw new Error(`GitHub Gist lookup failed (HTTP ${resp.status})`);
+    }
+    const gists = await resp.json();
+    if (Array.isArray(gists)) {
+      for (const g of gists) {
+        if (g && g.files && Object.prototype.hasOwnProperty.call(g.files, SYNC_FILENAME)) {
+          return g.id || '';
+        }
+      }
+    }
+    return '';
+  }
+
+  async function readRemoteGist(token, gistId) {
+    const resp = await nativeRequest(`${GITHUB_API}/gists/${encodeURIComponent(gistId)}`, {
+      method: 'GET',
+      headers: githubHeaders(token),
+      timeoutMs: 12000
+    });
+    if (resp.status === 404) return { likes: [], deleted: {} };
+    if (resp.status === 401) throw new Error('Invalid GitHub token (unauthorized).');
+    if (!resp.ok) throw new Error(`Failed to read remote gist (HTTP ${resp.status})`);
+    const data = await resp.json();
+    const fileObj = data?.files?.[SYNC_FILENAME];
+    if (!fileObj) return { likes: [], deleted: {} };
+    let content = fileObj.content || '';
+    if (fileObj.truncated && fileObj.raw_url) {
+      const rawResp = await nativeRequest(fileObj.raw_url, {
+        method: 'GET',
+        headers: githubHeaders(token),
+        timeoutMs: 12000
+      });
+      if (rawResp.ok) content = await rawResp.text();
+    }
+    if (!String(content).trim()) return { likes: [], deleted: {} };
+    const parsed = safeJsonParse(content, null);
+    if (!parsed) return { likes: [], deleted: {} };
+    if (Array.isArray(parsed)) return { likes: parsed, deleted: {} };
+    return {
+      likes: Array.isArray(parsed.likes) ? parsed.likes : [],
+      deleted: cleanDeletedMap(parsed.deleted_likes || {})
+    };
+  }
+
+  async function writeRemoteGist(token, gistId, likes, deleted) {
+    const payloadStr = JSON.stringify({
+      version: 1,
+      updated_at: Date.now() / 1000,
+      likes,
+      deleted_likes: deleted
+    }, null, 2);
+
+    const body = {
+      description: GIST_DESCRIPTION,
+      files: {
+        [SYNC_FILENAME]: { content: payloadStr }
+      }
+    };
+
+    if (gistId) {
+      const patchResp = await nativeRequest(`${GITHUB_API}/gists/${encodeURIComponent(gistId)}`, {
+        method: 'PATCH',
+        headers: githubHeaders(token, true),
+        data: body,
+        timeoutMs: 14000
+      });
+      if (patchResp.status === 200 || patchResp.status === 201) {
+        return gistId;
+      }
+      if (patchResp.status !== 404) {
+        throw new Error(`Failed to update private gist (HTTP ${patchResp.status})`);
+      }
+    }
+
+    body.public = false;
+    const postResp = await nativeRequest(`${GITHUB_API}/gists`, {
+      method: 'POST',
+      headers: githubHeaders(token, true),
+      data: body,
+      timeoutMs: 14000
+    });
+    if (postResp.status !== 200 && postResp.status !== 201) {
+      throw new Error(`Failed to create private gist (HTTP ${postResp.status}). Check that token has 'gist' scope.`);
+    }
+    const created = await postResp.json();
+    return created.id;
+  }
+
+  async function syncNow(tokenOverride = null, gistIdOverride = null) {
+    if (activeSyncPromise) {
+      return activeSyncPromise;
+    }
+
+    activeSyncPromise = (async () => {
+      const token = (tokenOverride !== null && tokenOverride !== undefined ? String(tokenOverride) : getSyncToken()).trim();
+      if (!token) {
+        return { ok: false, configured: false, error: 'Cloud sync is not configured' };
+      }
+
+      let gistId = (gistIdOverride !== null && gistIdOverride !== undefined ? String(gistIdOverride) : getSyncGistId()).trim();
+      const localLikes = getLikes();
+      const localDeleted = getDeletedLikes();
+
+      if (!gistId) {
+        gistId = await findExistingGist(token);
+      }
+
+      let remoteLikes = [];
+      let remoteDeleted = {};
+      if (gistId) {
+        const remote = await readRemoteGist(token, gistId);
+        remoteLikes = remote.likes;
+        remoteDeleted = remote.deleted;
+      }
+
+      const { mergedLikes, mergedDeleted } = mergeLibraries(
+        localLikes,
+        localDeleted,
+        remoteLikes,
+        remoteDeleted
+      );
+
+      saveLikes(mergedLikes);
+      saveDeletedLikes(mergedDeleted);
+
+      const finalGistId = await writeRemoteGist(token, gistId || null, mergedLikes, mergedDeleted);
+      const nowTs = Date.now() / 1000;
+      localStorage.setItem(STORAGE_KEYS.SYNC_TOKEN, token);
+      localStorage.setItem(STORAGE_KEYS.SYNC_GIST_ID, finalGistId);
+      localStorage.setItem(STORAGE_KEYS.LAST_SYNC_AT, String(nowTs));
+
+      return {
+        ok: true,
+        configured: true,
+        gist_id: finalGistId,
+        count: mergedLikes.length,
+        last_sync_at: nowTs
+      };
+    })();
+
+    try {
+      return await activeSyncPromise;
+    } finally {
+      activeSyncPromise = null;
+    }
+  }
+
+  function disconnectSync() {
+    localStorage.removeItem(STORAGE_KEYS.SYNC_TOKEN);
+    localStorage.removeItem(STORAGE_KEYS.SYNC_GIST_ID);
+    localStorage.removeItem(STORAGE_KEYS.LAST_SYNC_AT);
+  }
+
+  function scheduleBackgroundSync(delayMs = 1500) {
+    if (!getSyncToken()) return;
+    if (syncDebounceTimer) clearTimeout(syncDebounceTimer);
+    syncDebounceTimer = setTimeout(() => {
+      syncDebounceTimer = null;
+      syncNow().catch((err) => console.warn('Background Gist sync skipped:', err));
+    }, delayMs);
+  }
+
+  window.LucaMobileSync = {
+    mergeLibraries,
+    syncNow,
+    getSyncStatus,
+    disconnectSync
+  };
+
+  // =========================================================================
   // Library Export / Import Helper for Migrating Desktop Songs
   // =========================================================================
   window.LucaMobileLibrary = {
@@ -1014,6 +1343,38 @@
           setSetting(key, req.value);
           return jsonResponse({ status: 'saved' });
         }
+      }
+
+      if (path === '/api/sync/status' && method === 'GET') {
+        return jsonResponse(getSyncStatus());
+      }
+
+      if (path === '/api/sync/config' && method === 'POST') {
+        const req = safeJsonParse(init.body, {});
+        const token = String(req.token || '').trim();
+        if (!token) {
+          return jsonResponse({ ok: false, detail: 'GitHub token is required' }, 400);
+        }
+        try {
+          const result = await syncNow(token, req.gist_id || '');
+          return jsonResponse(result);
+        } catch (err) {
+          return jsonResponse({ ok: false, detail: err.message || 'Sync failed' }, 400);
+        }
+      }
+
+      if (path === '/api/sync/now' && method === 'POST') {
+        try {
+          const result = await syncNow();
+          return jsonResponse(result);
+        } catch (err) {
+          return jsonResponse({ ok: false, detail: err.message || 'Sync failed' }, 400);
+        }
+      }
+
+      if (path === '/api/sync/disconnect' && method === 'POST') {
+        disconnectSync();
+        return jsonResponse({ ok: true, configured: false });
       }
 
       return jsonResponse({ detail: 'Not found' }, 404);

@@ -2304,3 +2304,234 @@ button svg {
     padding: 28px 6px 140px;
   }
 }
+
+/* ==========================================================================
+   Private GitHub Gist Cloud Sync Button & Liquid Glass Modal
+   ========================================================================== */
+.sync-pill-btn {
+  position: relative;
+}
+
+.sync-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.28);
+  margin-left: 2px;
+  transition: background 0.25s ease, box-shadow 0.25s ease;
+}
+
+.sync-pill-btn.connected .sync-status-dot {
+  background: #6ee7b7;
+  box-shadow: 0 0 8px rgba(110, 231, 183, 0.85);
+}
+
+.sync-pill-btn.syncing svg {
+  animation: syncPulse 1.1s ease-in-out infinite;
+}
+
+@keyframes syncPulse {
+  0%, 100% { opacity: 0.45; transform: translateY(0); }
+  50% { opacity: 1; transform: translateY(1.5px); }
+}
+
+.sync-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 180;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: env(safe-area-inset-top, 12px) 14px env(safe-area-inset-bottom, 12px);
+  background: rgba(6, 7, 10, 0.52);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  animation: syncFadeIn 0.18s ease both;
+}
+
+.sync-modal-backdrop.hidden {
+  display: none;
+}
+
+@keyframes syncFadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.sync-modal {
+  width: min(410px, calc(100vw - 28px));
+  padding: 22px 22px 18px;
+  border-radius: 22px;
+  background: rgba(18, 19, 24, 0.84);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow:
+    var(--glass-rim-strong),
+    0 28px 70px rgba(0, 0, 0, 0.66);
+  backdrop-filter: blur(52px) saturate(185%);
+  -webkit-backdrop-filter: blur(52px) saturate(185%);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  animation: popupArrive 0.22s var(--spring-ease) both;
+}
+
+.sync-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.sync-modal-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.sync-modal-title-row h3 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 640;
+  letter-spacing: -0.02em;
+  color: rgba(255, 255, 255, 0.96);
+}
+
+.sync-status-pill {
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 560;
+  color: rgba(255, 255, 255, 0.62);
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+.sync-status-pill.connected {
+  color: #a7f3d0;
+  background: rgba(16, 185, 129, 0.16);
+  border-color: rgba(110, 231, 183, 0.28);
+}
+
+.sync-modal-close {
+  width: 30px;
+  height: 30px;
+  border: none;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.56);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.sync-modal-close svg {
+  width: 17px;
+  height: 17px;
+}
+
+.sync-modal-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.48;
+  color: rgba(255, 255, 255, 0.64);
+}
+
+.sync-meta-row {
+  font-size: 11.5px;
+  color: rgba(255, 255, 255, 0.58);
+  padding: 8px 11px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.sync-field-label {
+  font-size: 11.5px;
+  font-weight: 560;
+  color: rgba(255, 255, 255, 0.74);
+  margin-top: 2px;
+}
+
+.sync-token-input {
+  width: 100%;
+  box-sizing: border-box;
+  height: 40px;
+  padding: 0 13px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  background: rgba(255, 255, 255, 0.07);
+  color: #ffffff;
+  font-size: 13px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  outline: none;
+  -webkit-appearance: none;
+}
+
+.sync-token-input::placeholder {
+  color: rgba(255, 255, 255, 0.34);
+}
+
+.sync-token-input:focus {
+  border-color: rgba(255, 255, 255, 0.34);
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.sync-error-msg {
+  font-size: 12px;
+  line-height: 1.4;
+  color: #fca5a5;
+  padding: 8px 11px;
+  border-radius: 10px;
+  background: rgba(239, 68, 68, 0.16);
+  border: 1px solid rgba(248, 113, 113, 0.28);
+}
+
+.sync-modal-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+  flex-wrap: wrap;
+}
+
+.sync-action-btn {
+  height: 38px;
+  padding: 0 16px;
+  font-size: 13px;
+}
+
+.sync-modal-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-top: 6px;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.sync-text-btn {
+  background: transparent;
+  border: none;
+  color: rgba(255, 255, 255, 0.5);
+  font-size: 12px;
+  font-weight: 540;
+  cursor: pointer;
+  padding: 6px 2px;
+}
+
+.sync-text-btn:active {
+  color: #ffffff;
+}
+
+@media (max-width: 860px) {
+  .sync-modal {
+    width: calc(100vw - 28px);
+    padding: 20px 18px 16px;
+    border-radius: 24px;
+    background: rgba(15, 16, 22, 0.92);
+  }
+
+  .sync-token-input {
+    font-size: 16px;
+    height: 44px;
+  }
+}
