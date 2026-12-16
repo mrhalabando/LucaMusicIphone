@@ -789,6 +789,7 @@
       id: targetId,
       stream_url: streamUrl || hlsUrl,
       hls_url: hlsUrl,
+      contentLength: Number(bestFmt?.contentLength) || 0,
       title: vd.title || title || 'Unknown Title',
       artist: vd.author || artist || 'Unknown Artist',
       duration: dur,
@@ -1443,7 +1444,8 @@
         const vId = decodeURIComponent(path.slice('/api/stream/'.length));
         const title = url.searchParams.get('title') || '';
         const artist = url.searchParams.get('artist') || '';
-        const info = await resolveStream(vId, title, artist);
+        const forceFresh = url.searchParams.get('fresh') === '1';
+        const info = await resolveStream(vId, title, artist, forceFresh);
         return jsonResponse(info);
       }
 

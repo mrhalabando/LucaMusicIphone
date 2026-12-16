@@ -1,4 +1,5 @@
 import UIKit
+import WebKit
 import AVFoundation
 import Capacitor
 
@@ -32,6 +33,14 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 }
 
 class LucaBridgeViewController: CAPBridgeViewController {
+    override open func webViewConfiguration(for instanceConfiguration: InstanceConfiguration) -> WKWebViewConfiguration {
+        let config = super.webViewConfiguration(for: instanceConfiguration)
+        config.allowsInlineMediaPlayback = true
+        config.allowsPictureInPictureMediaPlayback = false
+        config.mediaTypesRequiringUserActionForPlayback = []
+        return config
+    }
+
     override open func viewDidLoad() {
         super.viewDidLoad()
         webView?.isOpaque = false

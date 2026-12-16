@@ -200,6 +200,10 @@ class NativeAudioProxy {
     return res;
   }
 
+  prefetchTrack(options) {
+    return this._invoke('prefetchTrack', options).catch(() => {});
+  }
+
   stop() {
     this._paused = true;
     this._currentTime = 0;
@@ -219,10 +223,10 @@ class NativeAudioProxy {
     }).catch(() => {});
   }
 
-  setVolumeDirect(val) {
+  setVolumeDirect(val, isDragging = false) {
     const clamped = Math.max(0, Math.min(1, Number(val) || 0));
     this._volume = clamped;
-    return this._invoke('setVolume', { volume: clamped }).catch(() => {});
+    return this._invoke('setVolume', { volume: clamped, isDragging: Boolean(isDragging) }).catch(() => {});
   }
 
   getState() {
@@ -277,10 +281,23 @@ class MusicPlayer {
     this.videoBgEnabled = true;
     this.currentVideoSession = 0;
 
-    // Dragging state
+    // Dragging & 120Hz smooth control state
     this.isSeeking = false;
     this.seekPreviewTime = 0;
+    this.seekLockUntil = 0;
+    this.lastFormattedTimeSec = -1;
+    this.progressRafId = null;
     this.isChangingVolume = false;
+    this.volumeSyncIgnoreUntil = 0;
+    this.mvDelayTimer = null;
+    this.prefetchTimer = null;
+    this._retriedFreshForSession = false;
+    this._rateThrottleAt = 0;
+    this._ratePendingTimer = null;
+    this._eqThrottleAt = 0;
+    this._eqPendingTimer = null;
+    this._lastRateDetentSnap = false;
+    this._eqDetentSnap = { bass: false, mid: false, treble: false };
     this.currentPlaySession = 0;
     this.consecutiveFailures = 0;
     this.isFetchingRadio = false;
@@ -338,6 +355,7 @@ class MusicPlayer {
     this.seekWrapper = document.getElementById('seekWrapper');
     this.seekTrack = document.getElementById('seekTrack');
     this.seekFill = document.getElementById('seekFill');
+    this.seekThumb = document.getElementById('seekThumb');
     this.seekTooltip = document.getElementById('seekTooltip');
 
     this.muteBtn = document.getElementById('muteBtn');
@@ -346,6 +364,7 @@ class MusicPlayer {
     this.volumeWrapper = document.getElementById('volumeWrapper');
     this.volumeTrack = document.getElementById('volumeTrack');
     this.volumeFill = document.getElementById('volumeFill');
+    this.volumeThumb = document.getElementById('volumeThumb');
 
     // Visualizer canvas
     const canvas = document.getElementById('visualizerCanvas');
@@ -360,7 +379,14 @@ class MusicPlayer {
     const max = parseFloat(input.max || '100');
     const val = parseFloat(input.value || '0');
     const pct = Math.max(0, Math.min(100, ((val - min) / (max - min)) * 100));
-    input.style.background = `linear-gradient(90deg, rgba(255, 255, 255, 0.92) 0%, rgba(255, 255, 255, 0.92) ${pct}%, rgba(255, 255, 255, 0.16) ${pct}%, rgba(255, 255, 255, 0.16) 100%)`;
+    input._pendingPct = pct;
+    if (input._fillRafPending) return;
+    input._fillRafPending = true;
+    requestAnimationFrame(() => {
+      input._fillRafPending = false;
+      const p = input._pendingPct ?? pct;
+      input.style.backgroundImage = `linear-gradient(90deg, rgba(255, 255, 255, 0.92) 0%, rgba(255, 255, 255, 0.92) ${p}%, rgba(255, 255, 255, 0.16) ${p}%, rgba(255, 255, 255, 0.16) 100%)`;
+    });
   }
 
   initVideoBgControls() {
@@ -516,7 +542,7 @@ class MusicPlayer {
         } catch (e) {}
         this.videoBackdropWrap?.classList.add('active');
         this.appRoot?.classList.add('video-bg-active');
-        if (!this.audio.paused) {
+        if (!this.audio.paused && !document.hidden) {
           this.bgMusicVideo.muted = true;
           this.bgMusicVideo.volume = 0;
           this.bgMusicVideo.play().catch(() => {});
@@ -623,10 +649,33 @@ class MusicPlayer {
     }).catch(() => {});
   }
 
-  applyVolumeUIOnly(val) {
+  renderSliderTrack(track, fill, thumb, ratio) {
+    const p = Math.max(0, Math.min(1, Number(ratio) || 0));
+    if (fill) {
+      fill.style.transform = `scaleX(${p.toFixed(4)})`;
+    }
+    if (thumb) {
+      const trackW = track ? (track.offsetWidth || track.getBoundingClientRect?.().width || 0) : 0;
+      if (trackW > 0) {
+        thumb.style.left = '';
+        thumb.style.setProperty('--thumb-x', `${(trackW * p).toFixed(2)}px`);
+      } else {
+        thumb.style.left = `${(p * 100).toFixed(2)}%`;
+        thumb.style.setProperty('--thumb-x', '0px');
+      }
+    }
+  }
+
+  applyVolumeUIOnly(val, { skipSliderTransform = false } = {}) {
     const clamped = Math.max(0, Math.min(1, Number(val) || 0));
     this.volume = clamped;
-    if (this.volumeFill) this.volumeFill.style.width = `${clamped * 100}%`;
+    if (!skipSliderTransform) {
+      if (this.volumeSliderCtrl) {
+        this.volumeSliderCtrl.sync(clamped);
+      } else {
+        this.renderSliderTrack(this.volumeTrack, this.volumeFill, this.volumeThumb, clamped);
+      }
+    }
     if (clamped <= 0.004) {
       this.isMuted = true;
       if (this.volHighIcon) this.volHighIcon.style.display = 'none';
@@ -649,134 +698,294 @@ class MusicPlayer {
     return (Number.isFinite(raw) && raw > 0) ? raw : exp;
   }
 
-  setupSliders() {
-    if (!this.seekWrapper) return;
-    const calculateSeekPos = (clientX) => {
-      const rect = this.seekTrack.getBoundingClientRect();
-      return Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+  startProgressLoop() {
+    if (this.progressRafId || !this.isPlaying || document.hidden) return;
+    const step = () => {
+      if (!this.isPlaying || document.hidden) {
+        this.progressRafId = null;
+        return;
+      }
+      if (!this.isSeeking && performance.now() >= this.seekLockUntil) {
+        const dur = this.getEffectiveDuration();
+        if (dur > 0) {
+          const cur = Math.min(dur, Math.max(0, Number(this.audio?.currentTime) || 0));
+          this.renderSliderTrack(this.seekTrack, this.seekFill, this.seekThumb, cur / dur);
+          const wholeSec = Math.floor(cur);
+          if (wholeSec !== this.lastFormattedTimeSec && this.currentTimeElem) {
+            this.lastFormattedTimeSec = wholeSec;
+            this.currentTimeElem.textContent = this.formatTime(cur);
+          }
+        }
+      }
+      this.progressRafId = requestAnimationFrame(step);
+    };
+    this.progressRafId = requestAnimationFrame(step);
+  }
+
+  stopProgressLoop() {
+    if (this.progressRafId) {
+      cancelAnimationFrame(this.progressRafId);
+      this.progressRafId = null;
+    }
+  }
+
+  attachSmoothSlider({ wrapper, track, fill, thumb, getInitialRatio, canDrag, onDragStart, onPreview, onCommit, onDragEnd }) {
+    if (!wrapper || !track) return null;
+    let active = false;
+    let mode = null; // 'touch' | 'mouse'
+    let pointerId = null;
+    let cachedRect = null;
+    let targetRatio = Math.max(0, Math.min(1, Number(getInitialRatio?.() || 0)));
+    let currentRatio = targetRatio;
+    let rafId = null;
+    let lastFrame = 0;
+
+    const getRect = () => {
+      if (cachedRect && cachedRect.width > 0) return cachedRect;
+      return track.getBoundingClientRect();
     };
 
-    this.seekWrapper.addEventListener('pointerdown', (e) => {
-      const dur = this.getEffectiveDuration();
-      if (!dur) return;
-      this.isSeeking = true;
-      this.seekWrapper.classList.add('dragging');
-      try {
-        this.seekWrapper.setPointerCapture(e.pointerId);
-      } catch (_) {}
-      const pos = calculateSeekPos(e.clientX);
-      this.seekFill.style.width = `${pos * 100}%`;
-      this.seekPreviewTime = pos * dur;
-      this.currentTimeElem.textContent = this.formatTime(this.seekPreviewTime);
-    });
+    const ratioFromX = (clientX) => {
+      const rect = getRect();
+      const width = Math.max(1, rect.width || track.offsetWidth || 1);
+      return Math.max(0, Math.min(1, (clientX - rect.left) / width));
+    };
 
-    this.seekWrapper.addEventListener('pointermove', (e) => {
-      const dur = this.getEffectiveDuration();
-      if (!dur) return;
-      const rect = this.seekTrack.getBoundingClientRect();
-      const pos = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-      const time = pos * dur;
-
-      if (this.seekTooltip) {
-        this.seekTooltip.style.left = `${(e.clientX - rect.left)}px`;
-        this.seekTooltip.textContent = this.formatTime(time);
-        this.seekTooltip.style.opacity = '1';
+    const step = (now) => {
+      const dt = Math.min(0.05, Math.max(0.001, (now - lastFrame) / 1000));
+      lastFrame = now;
+      const follow = 1 - Math.exp(-44 * dt);
+      currentRatio += (targetRatio - currentRatio) * follow;
+      if (Math.abs(targetRatio - currentRatio) < 0.0008) {
+        currentRatio = targetRatio;
       }
-
-      if (this.isSeeking) {
-        this.seekFill.style.width = `${pos * 100}%`;
-        this.seekPreviewTime = time;
-        this.currentTimeElem.textContent = this.formatTime(time);
+      this.renderSliderTrack(track, fill, thumb, currentRatio);
+      if (active || Math.abs(targetRatio - currentRatio) >= 0.0008) {
+        rafId = requestAnimationFrame(step);
+      } else {
+        rafId = null;
       }
-    });
+    };
 
-    const finishSeek = (e) => {
-      if (!this.isSeeking) return;
-      const dur = this.getEffectiveDuration();
-      if (dur) {
-        const target = (e && typeof e.clientX === 'number')
-          ? (calculateSeekPos(e.clientX) * dur)
-          : (Number(this.seekPreviewTime) || 0);
-        this.audio.currentTime = Math.max(0, Math.min(target, Math.max(0, dur - 0.25)));
+    const startAnim = () => {
+      if (!rafId) {
+        lastFrame = performance.now();
+        rafId = requestAnimationFrame(step);
       }
-      this.isSeeking = false;
-      this.seekWrapper.classList.remove('dragging');
-      if (this.seekTooltip) this.seekTooltip.style.opacity = '0';
-      if (e && e.pointerId !== undefined) {
+    };
+
+    const begin = (clientX, sourceMode, pId) => {
+      if (canDrag && !canDrag()) return false;
+      active = true;
+      mode = sourceMode;
+      pointerId = pId;
+      cachedRect = track.getBoundingClientRect();
+      wrapper.classList.add('dragging');
+      if (typeof getInitialRatio === 'function') {
+        currentRatio = Math.max(0, Math.min(1, Number(getInitialRatio()) || 0));
+      }
+      targetRatio = ratioFromX(clientX);
+      onDragStart?.(targetRatio, getRect());
+      onPreview?.(targetRatio, getRect(), clientX);
+      startAnim();
+      return true;
+    };
+
+    const update = (clientX) => {
+      if (!active) return;
+      targetRatio = ratioFromX(clientX);
+      onPreview?.(targetRatio, getRect(), clientX);
+      startAnim();
+    };
+
+    const finish = (clientX) => {
+      if (!active) return;
+      const finalRatio = typeof clientX === 'number' ? ratioFromX(clientX) : targetRatio;
+      targetRatio = finalRatio;
+      active = false;
+      mode = null;
+      if (pointerId !== null && pointerId !== undefined) {
         try {
-          if (this.seekWrapper.hasPointerCapture(e.pointerId)) {
-            this.seekWrapper.releasePointerCapture(e.pointerId);
+          if (wrapper.hasPointerCapture?.(pointerId)) {
+            wrapper.releasePointerCapture(pointerId);
           }
         } catch (_) {}
       }
+      pointerId = null;
+      wrapper.classList.remove('dragging');
+      onCommit?.(finalRatio);
+      onDragEnd?.(finalRatio);
+      cachedRect = null;
+      startAnim();
     };
 
-    this.seekWrapper.addEventListener('pointerup', finishSeek);
-    this.seekWrapper.addEventListener('pointercancel', finishSeek);
-    window.addEventListener('pointermove', (e) => {
-      if (!this.isSeeking) return;
-      const dur = this.getEffectiveDuration();
-      if (!dur) return;
-      const pos = calculateSeekPos(e.clientX);
-      const time = pos * dur;
-      this.seekFill.style.width = `${pos * 100}%`;
-      this.seekPreviewTime = time;
-      this.currentTimeElem.textContent = this.formatTime(time);
+    wrapper.addEventListener('touchstart', (e) => {
+      if (!e.touches || e.touches.length !== 1) return;
+      e.stopPropagation();
+      begin(e.touches[0].clientX, 'touch', null);
+    }, { passive: false });
+
+    wrapper.addEventListener('touchmove', (e) => {
+      if (!active || mode !== 'touch' || !e.touches || !e.touches.length) return;
+      e.stopPropagation();
+      if (e.cancelable) e.preventDefault();
+      update(e.touches[0].clientX);
+    }, { passive: false });
+
+    const onTouchEnd = (e) => {
+      if (!active || mode !== 'touch') return;
+      e.stopPropagation();
+      const t = e.changedTouches && e.changedTouches[0];
+      finish(t ? t.clientX : undefined);
+    };
+    wrapper.addEventListener('touchend', onTouchEnd, { passive: true });
+    wrapper.addEventListener('touchcancel', onTouchEnd, { passive: true });
+
+    wrapper.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'touch') return;
+      if (e.button !== undefined && e.button !== 0) return;
+      e.stopPropagation();
+      if (!begin(e.clientX, 'mouse', e.pointerId)) return;
+      try { wrapper.setPointerCapture?.(e.pointerId); } catch (_) {}
     });
-    window.addEventListener('pointerup', finishSeek);
-    window.addEventListener('pointercancel', finishSeek);
-    this.seekWrapper.addEventListener('mouseleave', () => {
+
+    wrapper.addEventListener('pointermove', (e) => {
+      if (e.pointerType === 'touch') return;
+      if (active && mode === 'mouse') {
+        update(e.clientX);
+      } else if (!active && canDrag?.()) {
+        onPreview?.(ratioFromX(e.clientX), track.getBoundingClientRect(), e.clientX, true);
+      }
+    });
+
+    window.addEventListener('pointermove', (e) => {
+      if (!active || mode !== 'mouse' || e.pointerType === 'touch') return;
+      update(e.clientX);
+    });
+
+    const onMouseEnd = (e) => {
+      if (!active || mode !== 'mouse' || e.pointerType === 'touch') return;
+      finish(typeof e.clientX === 'number' ? e.clientX : undefined);
+    };
+    window.addEventListener('pointerup', onMouseEnd);
+    window.addEventListener('pointercancel', onMouseEnd);
+
+    return {
+      sync: (ratio) => {
+        if (active) return;
+        const clamped = Math.max(0, Math.min(1, Number(ratio) || 0));
+        currentRatio = clamped;
+        targetRatio = clamped;
+        this.renderSliderTrack(track, fill, thumb, clamped);
+      }
+    };
+  }
+
+  setupSliders() {
+    this.seekSliderCtrl = this.attachSmoothSlider({
+      wrapper: this.seekWrapper,
+      track: this.seekTrack,
+      fill: this.seekFill,
+      thumb: this.seekThumb,
+      getInitialRatio: () => {
+        const dur = this.getEffectiveDuration();
+        return dur > 0 ? Math.min(1, Math.max(0, (Number(this.audio?.currentTime) || 0) / dur)) : 0;
+      },
+      canDrag: () => this.getEffectiveDuration() > 0,
+      onDragStart: () => {
+        this.isSeeking = true;
+        this.stopProgressLoop();
+        this.triggerHaptic('selection');
+      },
+      onPreview: (ratio, rect, clientX, isHoverOnly = false) => {
+        const dur = this.getEffectiveDuration();
+        if (!dur) return;
+        const time = ratio * dur;
+        if (this.seekTooltip && rect) {
+          const x = typeof clientX === 'number' ? (clientX - rect.left) : (ratio * rect.width);
+          this.seekTooltip.style.left = `${x}px`;
+          this.seekTooltip.textContent = this.formatTime(time);
+          this.seekTooltip.style.opacity = '1';
+        }
+        if (!isHoverOnly && this.isSeeking) {
+          this.seekPreviewTime = time;
+          this.lastFormattedTimeSec = Math.floor(time);
+          if (this.currentTimeElem) {
+            this.currentTimeElem.textContent = this.formatTime(time);
+          }
+        }
+      },
+      onCommit: (ratio) => {
+        const dur = this.getEffectiveDuration();
+        if (dur > 0) {
+          const target = Math.max(0, Math.min(ratio * dur, Math.max(0, dur - 0.25)));
+          this.seekLockUntil = performance.now() + 500;
+          this.lastFormattedTimeSec = Math.floor(target);
+          if (this.currentTimeElem) {
+            this.currentTimeElem.textContent = this.formatTime(target);
+          }
+          this.audio.currentTime = target;
+        }
+        this.isSeeking = false;
+        if (this.seekTooltip) this.seekTooltip.style.opacity = '0';
+        if (this.isPlaying) {
+          this.startProgressLoop();
+        }
+      }
+    });
+
+    this.seekWrapper?.addEventListener('mouseleave', () => {
       if (!this.isSeeking && this.seekTooltip) {
         this.seekTooltip.style.opacity = '0';
       }
     });
 
-    if (this.volumeWrapper && this.volumeTrack) {
-      const calculateVolPos = (clientX) => {
-        const rect = this.volumeTrack.getBoundingClientRect();
-        return Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-      };
-
-      this.volumeWrapper.addEventListener('pointerdown', (e) => {
+    let lastVolIpcAt = 0;
+    this.volumeSliderCtrl = this.attachSmoothSlider({
+      wrapper: this.volumeWrapper,
+      track: this.volumeTrack,
+      fill: this.volumeFill,
+      thumb: this.volumeThumb,
+      getInitialRatio: () => this.volume,
+      canDrag: () => true,
+      onDragStart: () => {
         this.isChangingVolume = true;
-        this.volumeWrapper.classList.add('dragging');
-        try { this.volumeWrapper.setPointerCapture(e.pointerId); } catch (_) {}
-        const pos = calculateVolPos(e.clientX);
-        this.setVolume(pos);
-      });
-
-      this.volumeWrapper.addEventListener('pointermove', (e) => {
-        if (this.isChangingVolume) {
-          const pos = calculateVolPos(e.clientX);
-          this.setVolume(pos);
-        }
-      });
-
-      const finishVol = (e) => {
-        if (this.isChangingVolume) {
-          this.isChangingVolume = false;
-          this.volumeWrapper.classList.remove('dragging');
-          if (e.pointerId !== undefined) {
-            try {
-              if (this.volumeWrapper.hasPointerCapture(e.pointerId)) {
-                this.volumeWrapper.releasePointerCapture(e.pointerId);
-              }
-            } catch (_) {}
+        this.volumeSyncIgnoreUntil = performance.now() + 1200;
+        this.triggerHaptic('selection');
+      },
+      onPreview: (ratio) => {
+        this.volumeSyncIgnoreUntil = performance.now() + 1200;
+        this.applyVolumeUIOnly(ratio, { skipSliderTransform: true });
+        if (this.nativeAudio) {
+          const now = performance.now();
+          if (now - lastVolIpcAt >= 50) {
+            lastVolIpcAt = now;
+            this.nativeAudio.setVolumeDirect(ratio, true);
           }
+        } else {
+          try { this.audio.volume = this.sliderToGain(ratio); } catch (_) {}
         }
-      };
-
-      this.volumeWrapper.addEventListener('pointerup', finishVol);
-      this.volumeWrapper.addEventListener('pointercancel', finishVol);
-      window.addEventListener('pointermove', (e) => {
-        if (this.isChangingVolume) {
-          const pos = calculateVolPos(e.clientX);
-          this.setVolume(pos);
+      },
+      onCommit: (ratio) => {
+        this.isChangingVolume = false;
+        this.volumeSyncIgnoreUntil = performance.now() + 950;
+        this.applyVolumeUIOnly(ratio, { skipSliderTransform: true });
+        if (this.nativeAudio) {
+          this.nativeAudio.setVolumeDirect(ratio, false);
+        } else {
+          try { this.audio.volume = this.sliderToGain(ratio); } catch (_) {}
         }
-      });
+      }
+    });
 
-      window.addEventListener('pointerup', finishVol);
-    }
+    const resyncThumbPositions = () => {
+      const dur = this.getEffectiveDuration();
+      const seekRatio = dur > 0 ? Math.min(1, Math.max(0, (Number(this.audio?.currentTime) || 0) / dur)) : 0;
+      this.renderSliderTrack(this.seekTrack, this.seekFill, this.seekThumb, seekRatio);
+      this.renderSliderTrack(this.volumeTrack, this.volumeFill, this.volumeThumb, this.isMuted ? 0 : this.volume);
+    };
+    requestAnimationFrame(resyncThumbPositions);
+    window.addEventListener('resize', resyncThumbPositions, { passive: true });
   }
 
   triggerHaptic(style = 'light') {
@@ -1007,7 +1216,7 @@ class MusicPlayer {
         else if (action === 'previous') this.playPrevious();
       };
       this.nativeAudio.onVolumeChange = (vol) => {
-        if (!this.isChangingVolume) {
+        if (!this.isChangingVolume && performance.now() > this.volumeSyncIgnoreUntil) {
           this.applyVolumeUIOnly(vol);
         }
       };
@@ -1018,20 +1227,30 @@ class MusicPlayer {
 
     this.audio.addEventListener('play', () => {
       this.isPlaying = true;
-      this.applyPlaybackRate();
+      if (!this.nativeAudio) {
+        this.applyPlaybackRate();
+      }
       this.updatePlayState();
+      this.startProgressLoop();
       if (this.visualizer) this.visualizer.start();
-      if (this.videoBgEnabled && this.bgMusicVideo && this.bgMusicVideo.src) {
+      if (this.videoBgEnabled && this.bgMusicVideo && this.bgMusicVideo.src && !document.hidden) {
         this.bgMusicVideo.play().catch(() => {});
       }
     });
 
     this.audio.addEventListener('loadedmetadata', () => {
-      this.applyPlaybackRate();
+      if (!this.nativeAudio) {
+        this.applyPlaybackRate();
+      }
+      const dur = this.getEffectiveDuration();
+      if (dur > 0 && this.totalDurationElem) {
+        this.totalDurationElem.textContent = this.formatTime(dur);
+      }
     });
 
     this.audio.addEventListener('pause', () => {
       this.isPlaying = false;
+      this.stopProgressLoop();
       this.updatePlayState();
       if (this.visualizer) this.visualizer.stop();
       if (this.bgMusicVideo) {
@@ -1040,11 +1259,39 @@ class MusicPlayer {
     });
 
     this.audio.addEventListener('seeked', () => {
+      this.seekLockUntil = 0;
+      const dur = this.getEffectiveDuration();
+      if (dur > 0 && !this.isSeeking) {
+        const cur = Math.min(dur, Math.max(0, Number(this.audio?.currentTime) || 0));
+        this.renderSliderTrack(this.seekTrack, this.seekFill, this.seekThumb, cur / dur);
+        if (this.currentTimeElem) {
+          this.lastFormattedTimeSec = Math.floor(cur);
+          this.currentTimeElem.textContent = this.formatTime(cur);
+        }
+      }
       if (this.videoBgEnabled && this.bgMusicVideo && this.bgMusicVideo.readyState >= 1) {
         try {
           const vDur = this.bgMusicVideo.duration || 9999;
           this.bgMusicVideo.currentTime = this.audio.currentTime % vDur;
         } catch (e) {}
+      }
+    });
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        this.stopProgressLoop();
+        if (this.bgMusicVideo) {
+          try { this.bgMusicVideo.pause(); } catch (_) {}
+        }
+      } else {
+        if (this.isPlaying) {
+          this.startProgressLoop();
+        }
+        if (this.isPlaying && this.videoBgEnabled && this.bgMusicVideo && this.bgMusicVideo.src) {
+          this.bgMusicVideo.muted = true;
+          this.bgMusicVideo.volume = 0;
+          this.bgMusicVideo.play().catch(() => {});
+        }
       }
     });
 
@@ -1095,7 +1342,7 @@ class MusicPlayer {
     }
   }
 
-  async playTrack(track, queue = null) {
+  async playTrack(track, queue = null, { forceFresh = false } = {}) {
     if (!track) return;
     const videoId = track.video_id || track.id;
     if (!videoId) return;
@@ -1128,14 +1375,49 @@ class MusicPlayer {
       this.currentIndex = this.queue.findIndex(t => (t.id || t.video_id) === videoId);
     }
 
+    const titleParam = encodeURIComponent(track.title || '');
+    const artistParam = encodeURIComponent(track.artist || '');
+    const currentSession = ++this.currentPlaySession;
+
+    if (this.mvDelayTimer) {
+      clearTimeout(this.mvDelayTimer);
+      this.mvDelayTimer = null;
+    }
+    if (this.prefetchTimer) {
+      clearTimeout(this.prefetchTimer);
+      this.prefetchTimer = null;
+    }
+    if (!forceFresh) {
+      this._retriedFreshForSession = false;
+    }
+
+    // Stop previous track & background video IMMEDIATELY so audio stream gets 100% priority
+    this.isLoadingTrack = true;
+    this.pausedByUserDuringLoad = false;
+    this.isSeeking = false;
+    this.seekLockUntil = 0;
+    this.lastFormattedTimeSec = 0;
+    this.stopProgressLoop();
+    this.seekWrapper?.classList.remove('dragging');
+    this.renderSliderTrack(this.seekTrack, this.seekFill, this.seekThumb, 0);
+    if (this.currentTimeElem) this.currentTimeElem.textContent = '0:00';
+    this.stopVideoBackground();
+
+    if (this.nativeAudio) {
+      this.nativeAudio.stop();
+    } else {
+      try { this.audio.pause(); } catch (_) {}
+    }
+    if (this.htmlAudio && this.htmlAudio !== this.audio) {
+      try { this.htmlAudio.pause(); } catch (_) {}
+    }
+    this.isPlaying = false;
+    this.updatePlayState();
+
     this.currentTrack = track;
     this.updateTrackUI(track);
     this.renderQueue();
     this.checkIfLiked(videoId);
-
-    if (this.videoBgEnabled) {
-      this.loadMusicVideoForTrack(track, false);
-    }
 
     fetch('/api/history', {
       method: 'POST',
@@ -1147,28 +1429,9 @@ class MusicPlayer {
       this.lyricsEngine.loadLyrics(track);
     }
 
-    const titleParam = encodeURIComponent(track.title || '');
-    const artistParam = encodeURIComponent(track.artist || '');
-    const currentSession = ++this.currentPlaySession;
-
-    this.isLoadingTrack = true;
-    this.pausedByUserDuringLoad = false;
-    this.isSeeking = false;
-    this.seekWrapper?.classList.remove('dragging');
-
     try {
-      if (this.nativeAudio) {
-        this.nativeAudio.stop();
-      } else {
-        try { this.audio.pause(); } catch (_) {}
-      }
-      if (this.htmlAudio && this.htmlAudio !== this.audio) {
-        try { this.htmlAudio.pause(); } catch (_) {}
-      }
-      this.isPlaying = false;
-      this.updatePlayState();
-
-      const streamUrl = `/api/stream/${encodeURIComponent(videoId)}?title=${titleParam}&artist=${artistParam}`;
+      const freshQuery = forceFresh ? '&fresh=1' : '';
+      const streamUrl = `/api/stream/${encodeURIComponent(videoId)}?title=${titleParam}&artist=${artistParam}${freshQuery}`;
       const resp = await new Promise((resolve, reject) => {
         let done = false;
         const timer = setTimeout(() => {
@@ -1214,16 +1477,20 @@ class MusicPlayer {
         await this.nativeAudio.loadTrack({
           url: data.stream_url,
           hlsUrl: data.hls_url || '',
+          videoId: data.id || videoId,
+          contentLength: Number(data.contentLength) || 0,
           duration: resolvedDur,
           title: track.title || data.title || 'Unknown Title',
           artist: track.artist || data.artist || 'Unknown Artist',
           album: track.album || 'LucaMusic',
           artworkUrl: hiArtwork,
-          autoPlay: !this.pausedByUserDuringLoad
+          autoPlay: !this.pausedByUserDuringLoad,
+          rate: this.playbackRate || 1.0,
+          bass: Number(this.equalizerGains?.bass) || 0,
+          mid: Number(this.equalizerGains?.mid) || 0,
+          treble: Number(this.equalizerGains?.treble) || 0
         });
         if (currentSession !== this.currentPlaySession) return;
-        this.nativeAudio.setEqualizer(this.equalizerGains);
-        this.applyPlaybackRate();
       } else {
         this.audio.src = data.stream_url;
         this.audio.load();
@@ -1258,6 +1525,24 @@ class MusicPlayer {
       if (currentSession !== this.currentPlaySession) return;
       this.consecutiveFailures = 0;
       this.updateMediaSessionMetadata();
+
+      // Defer music video lookup slightly so the primary audio file gets full bandwidth first
+      if (this.videoBgEnabled) {
+        this.mvDelayTimer = setTimeout(() => {
+          this.mvDelayTimer = null;
+          if (currentSession === this.currentPlaySession && this.videoBgEnabled) {
+            this.loadMusicVideoForTrack(track, false);
+          }
+        }, 350);
+      }
+
+      // Background-prefetch the next queued track into LucaAudioCache so skips/swipes start instantly
+      this.prefetchTimer = setTimeout(() => {
+        this.prefetchTimer = null;
+        if (currentSession === this.currentPlaySession) {
+          this.prefetchNextTrack(currentSession);
+        }
+      }, 1800);
     } catch (err) {
       if (err?.name === 'AbortError' || currentSession !== this.currentPlaySession) {
         return;
@@ -1282,6 +1567,26 @@ class MusicPlayer {
         this.isLoadingTrack = false;
       }
     }
+  }
+
+  async prefetchNextTrack(expectedSession) {
+    if (!this.nativeAudio || this.currentIndex + 1 >= this.queue.length) return;
+    const nextTrack = this.queue[this.currentIndex + 1];
+    const nextId = nextTrack?.id || nextTrack?.video_id;
+    if (!nextId) return;
+    try {
+      const tP = encodeURIComponent(nextTrack.title || '');
+      const aP = encodeURIComponent(nextTrack.artist || '');
+      const resp = await fetch(`/api/stream/${encodeURIComponent(nextId)}?title=${tP}&artist=${aP}`);
+      if (!resp.ok || expectedSession !== this.currentPlaySession) return;
+      const data = await resp.json();
+      if (expectedSession !== this.currentPlaySession || !data?.stream_url) return;
+      this.nativeAudio.prefetchTrack({
+        url: data.stream_url,
+        videoId: data.id || nextId,
+        contentLength: Number(data.contentLength) || 0
+      });
+    } catch (_) {}
   }
 
   playSearchTrack(track) {
@@ -1392,6 +1697,8 @@ class MusicPlayer {
     if (this.currentIndex > 0) {
       this.currentIndex--;
       this.playTrack(this.queue[this.currentIndex]);
+    } else if (this.currentTrack) {
+      this.audio.currentTime = 0;
     }
   }
 
@@ -1471,8 +1778,9 @@ class MusicPlayer {
   setVolume(val) {
     const clamped = Math.max(0, Math.min(1, Number(val) || 0));
     this.applyVolumeUIOnly(clamped);
+    this.volumeSliderCtrl?.sync(clamped);
     if (this.nativeAudio) {
-      this.nativeAudio.setVolumeDirect(clamped);
+      this.nativeAudio.setVolumeDirect(clamped, false);
     } else {
       try { this.audio.volume = this.sliderToGain(clamped); } catch (_) {}
     }
@@ -1483,11 +1791,12 @@ class MusicPlayer {
       this.setVolume(this.volume > 0.02 ? this.volume : 0.5);
     } else {
       if (this.nativeAudio) {
-        this.nativeAudio.setVolumeDirect(0);
+        this.nativeAudio.setVolumeDirect(0, false);
       } else {
         try { this.audio.volume = 0; } catch (_) {}
       }
-      if (this.volumeFill) this.volumeFill.style.width = '0%';
+      this.renderSliderTrack(this.volumeTrack, this.volumeFill, this.volumeThumb, 0);
+      this.volumeSliderCtrl?.sync(0);
       if (this.volHighIcon) this.volHighIcon.style.display = 'none';
       if (this.volMuteIcon) this.volMuteIcon.style.display = 'block';
       this.isMuted = true;
@@ -1498,9 +1807,11 @@ class MusicPlayer {
     if (this.nativeAudio && !this.isLoadingTrack && Boolean(this.isPlaying) !== Boolean(!this.audio.paused)) {
       this.isPlaying = !this.audio.paused;
       this.updatePlayState();
+      if (this.isPlaying) this.startProgressLoop();
+      else this.stopProgressLoop();
     }
     const dur = this.getEffectiveDuration();
-    if (!dur || this.isSeeking) return;
+    if (!dur || this.isSeeking || performance.now() < this.seekLockUntil) return;
     const rawCur = Number(this.audio.currentTime) || 0;
     const rawDur = Number(this.audio.duration) || 0;
 
@@ -1512,10 +1823,15 @@ class MusicPlayer {
     }
 
     const cur = Math.min(rawCur, dur);
-    const percent = Math.min(100, (cur / dur) * 100);
-    this.seekFill.style.width = `${percent}%`;
-    this.currentTimeElem.textContent = this.formatTime(cur);
-    this.totalDurationElem.textContent = this.formatTime(dur);
+    this.renderSliderTrack(this.seekTrack, this.seekFill, this.seekThumb, dur > 0 ? (cur / dur) : 0);
+    const wholeSec = Math.floor(cur);
+    if (wholeSec !== this.lastFormattedTimeSec && this.currentTimeElem) {
+      this.lastFormattedTimeSec = wholeSec;
+      this.currentTimeElem.textContent = this.formatTime(cur);
+    }
+    if (this.totalDurationElem) {
+      this.totalDurationElem.textContent = this.formatTime(dur);
+    }
     if (!this.nativeAudio && 'mediaSession' in navigator && typeof navigator.mediaSession.setPositionState === 'function') {
       try {
         navigator.mediaSession.setPositionState({
@@ -1536,6 +1852,11 @@ class MusicPlayer {
     console.warn("Audio element error:", e);
     if (this.nativeAudio && this.currentTrack) {
       const errSession = this.currentPlaySession;
+      if (!this._retriedFreshForSession) {
+        this._retriedFreshForSession = true;
+        this.playTrack(this.currentTrack, null, { forceFresh: true });
+        return;
+      }
       this.consecutiveFailures = (this.consecutiveFailures || 0) + 1;
       if (this.consecutiveFailures <= 2) {
         window.app?.showToast("Unable to play track, trying next...");
@@ -1750,14 +2071,21 @@ class MusicPlayer {
     });
 
     if (this.speedSlider) {
+      this.speedPopup.addEventListener('touchstart', e => e.stopPropagation(), { passive: true });
+      this.speedPopup.addEventListener('touchmove', e => e.stopPropagation(), { passive: true });
       this.speedSlider.addEventListener('input', (e) => {
-        this.setPlaybackRate(parseFloat(e.target.value));
+        this.setPlaybackRate(parseFloat(e.target.value), { isDragging: true });
+      });
+      this.speedSlider.addEventListener('change', (e) => {
+        this.setPlaybackRate(parseFloat(e.target.value), { isDragging: false });
       });
     }
 
     if (this.speedValueLabel) {
       this.speedValueLabel.addEventListener('click', () => {
-        this.setPlaybackRate(1.0);
+        this._lastRateDetentSnap = false;
+        this.setPlaybackRate(1.0, { isDragging: false, skipDetent: true });
+        this.triggerHaptic('selection');
       });
     }
   }
@@ -1781,15 +2109,18 @@ class MusicPlayer {
 
       this.equalizerSliders[band] = slider;
       this.equalizerLabels[band] = label;
-      this.setEqualizerBand(band, saved);
+      this.setEqualizerBand(band, saved, { isDragging: false, skipDetent: true });
       if (slider) {
         slider.value = String(saved);
         this.updateRangeInputFill(slider);
-        slider.addEventListener('input', (event) => this.setEqualizerBand(band, event.target.value));
+        slider.addEventListener('input', (event) => this.setEqualizerBand(band, event.target.value, { isDragging: true }));
+        slider.addEventListener('change', (event) => this.setEqualizerBand(band, event.target.value, { isDragging: false }));
       }
     });
 
     if (!this.equalizerBtn || !this.equalizerPopup) return;
+    this.equalizerPopup.addEventListener('touchstart', event => event.stopPropagation(), { passive: true });
+    this.equalizerPopup.addEventListener('touchmove', event => event.stopPropagation(), { passive: true });
     this.equalizerBtn.addEventListener('click', (event) => {
       event.stopPropagation();
       this.speedPopup?.classList.add('hidden');
@@ -1805,23 +2136,59 @@ class MusicPlayer {
       }
     });
     this.equalizerResetBtn?.addEventListener('click', () => {
-      ['bass', 'mid', 'treble'].forEach(band => this.setEqualizerBand(band, 0));
+      ['bass', 'mid', 'treble'].forEach(band => this.setEqualizerBand(band, 0, { isDragging: false, skipDetent: true }));
+      this.triggerHaptic('selection');
     });
     this.updateEqualizerButtonState();
   }
 
-  setEqualizerBand(band, gain) {
+  setEqualizerBand(band, gain, { isDragging = false, skipDetent = false } = {}) {
     if (!this.equalizerGains || !(band in this.equalizerGains)) return;
-    const value = Math.max(-12, Math.min(12, Number(gain) || 0));
+    let value = Math.max(-12, Math.min(12, Math.round((Number(gain) || 0) * 2) / 2));
+    if (!skipDetent && Math.abs(value) <= 0.45) {
+      if (!this._eqDetentSnap[band]) {
+        this._eqDetentSnap[band] = true;
+        this.triggerHaptic('selection');
+      }
+      value = 0;
+    } else if (Math.abs(value) > 0.6) {
+      this._eqDetentSnap[band] = false;
+    }
+
     this.equalizerGains[band] = value;
     this.visualizer?.setEqualizerBand(band, value);
-    this.nativeAudio?.setEqualizer(this.equalizerGains);
+
+    if (this.nativeAudio) {
+      const pushEq = () => {
+        this._eqThrottleAt = performance.now();
+        this.nativeAudio?.setEqualizer(this.equalizerGains);
+      };
+      if (!isDragging) {
+        if (this._eqPendingTimer) {
+          clearTimeout(this._eqPendingTimer);
+          this._eqPendingTimer = null;
+        }
+        pushEq();
+      } else {
+        const now = performance.now();
+        if (now - this._eqThrottleAt >= 24) {
+          pushEq();
+        } else if (!this._eqPendingTimer) {
+          this._eqPendingTimer = setTimeout(() => {
+            this._eqPendingTimer = null;
+            pushEq();
+          }, 24);
+        }
+      }
+    }
+
     if (this.equalizerSliders?.[band]) {
       this.equalizerSliders[band].value = String(value);
       this.updateRangeInputFill(this.equalizerSliders[band]);
     }
     if (this.equalizerLabels?.[band]) {
-      this.equalizerLabels[band].textContent = `${value > 0 ? '+' : ''}${value} dB`;
+      const formatted = Number.isInteger(value) ? String(value) : value.toFixed(1);
+      this.equalizerLabels[band].textContent = `${value > 0 ? '+' : ''}${formatted} dB`;
     }
     try { localStorage.setItem(`lucamusic-eq-${band}`, String(value)); } catch (e) {}
     this.updateEqualizerButtonState();
@@ -1834,21 +2201,54 @@ class MusicPlayer {
     this.equalizerBtn.classList.toggle('active', Boolean(adjusted || open));
   }
 
-  applyPlaybackRate() {
-    if (this.audio) {
+  applyPlaybackRate(isDragging = false) {
+    const rate = this.playbackRate || 1.0;
+    if (this.nativeAudio) {
+      const pushRate = () => {
+        this._rateThrottleAt = performance.now();
+        this.nativeAudio.playbackRate = rate;
+      };
+      if (!isDragging) {
+        if (this._ratePendingTimer) {
+          clearTimeout(this._ratePendingTimer);
+          this._ratePendingTimer = null;
+        }
+        pushRate();
+      } else {
+        const now = performance.now();
+        if (now - this._rateThrottleAt >= 24) {
+          pushRate();
+        } else if (!this._ratePendingTimer) {
+          this._ratePendingTimer = setTimeout(() => {
+            this._ratePendingTimer = null;
+            pushRate();
+          }, 24);
+        }
+      }
+    } else if (this.audio) {
       this.audio.preservesPitch = false;
       this.audio.mozPreservesPitch = false;
       this.audio.webkitPreservesPitch = false;
-      this.audio.playbackRate = this.playbackRate || 1.0;
+      this.audio.playbackRate = rate;
     }
     if (this.bgMusicVideo) {
-      this.bgMusicVideo.playbackRate = this.playbackRate || 1.0;
+      this.bgMusicVideo.playbackRate = rate;
     }
   }
 
-  setPlaybackRate(rate) {
-    this.playbackRate = Math.round(rate * 100) / 100;
-    this.applyPlaybackRate();
+  setPlaybackRate(rate, { isDragging = false, skipDetent = false } = {}) {
+    let nextRate = Math.max(0.5, Math.min(2.0, Math.round((Number(rate) || 1.0) * 100) / 100));
+    if (!skipDetent && Math.abs(nextRate - 1.0) <= 0.025) {
+      if (!this._lastRateDetentSnap) {
+        this._lastRateDetentSnap = true;
+        this.triggerHaptic('selection');
+      }
+      nextRate = 1.0;
+    } else if (Math.abs(nextRate - 1.0) > 0.03) {
+      this._lastRateDetentSnap = false;
+    }
+    this.playbackRate = nextRate;
+    this.applyPlaybackRate(isDragging);
 
     if (this.speedSlider) {
       this.speedSlider.value = this.playbackRate;

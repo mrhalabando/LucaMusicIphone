@@ -24,6 +24,17 @@ class LyricsEngine {
 
     this.initWheelSupport();
     this.startLoop();
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        if (this.rafId) {
+          cancelAnimationFrame(this.rafId);
+          this.rafId = null;
+        }
+      } else {
+        this.startLoop();
+      }
+    });
   }
 
   initWheelSupport() {
@@ -65,8 +76,13 @@ class LyricsEngine {
   }
 
   startLoop() {
+    if (this.rafId || document.hidden) return;
     this.lastTickTime = performance.now();
     const step = (now) => {
+      if (document.hidden) {
+        this.rafId = null;
+        return;
+      }
       this.tick(now);
       this.rafId = requestAnimationFrame(step);
     };
@@ -92,10 +108,13 @@ class LyricsEngine {
     this.targetScrollY = 0;
 
     try {
+      const songDur = Number(song.duration);
       const actualDur = Math.round(
-        (this.audioElement && this.audioElement.duration && isFinite(this.audioElement.duration))
-          ? this.audioElement.duration
-          : (song.duration || 0)
+        Number.isFinite(songDur) && songDur > 0
+          ? songDur
+          : ((this.audioElement && this.audioElement.duration && isFinite(this.audioElement.duration))
+              ? this.audioElement.duration
+              : 0)
       );
       const resp = await fetch(`/api/lyrics?title=${encodeURIComponent(song.title)}&artist=${encodeURIComponent(song.artist)}&duration=${actualDur}`);
       const data = await resp.json();

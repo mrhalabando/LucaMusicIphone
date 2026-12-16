@@ -353,9 +353,8 @@
           <span id="currentTime">0:00</span>
           <div id="seekWrapper" class="slider-wrapper">
             <div id="seekTrack" class="slider-track">
-              <div id="seekFill" class="slider-fill">
-                <div class="slider-thumb"></div>
-              </div>
+              <div id="seekFill" class="slider-fill"></div>
+              <div id="seekThumb" class="slider-thumb"></div>
             </div>
             <div id="seekTooltip" class="seek-tooltip">0:00</div>
           </div>
@@ -373,9 +372,8 @@
           </button>
           <div id="volumeWrapper" class="slider-wrapper">
             <div id="volumeTrack" class="slider-track">
-              <div id="volumeFill" class="slider-fill" style="width:80%;">
-                <div class="slider-thumb"></div>
-              </div>
+              <div id="volumeFill" class="slider-fill"></div>
+              <div id="volumeThumb" class="slider-thumb"></div>
             </div>
           </div>
           <span class="volume-max-icon" aria-hidden="true">
@@ -409,7 +407,7 @@
             </div>
             <div class="speed-slider-wrap">
               <span class="speed-bound">0.5x</span>
-              <input type="range" id="speedSlider" min="0.5" max="2.0" step="0.05" value="1.0" class="glass-range-input">
+              <input type="range" id="speedSlider" min="0.5" max="2.0" step="0.01" value="1.0" class="glass-range-input">
               <span class="speed-bound">2.0x</span>
             </div>
           </div>
@@ -431,17 +429,17 @@
             </div>
             <label class="tuner-band">
               <span>Bass</span>
-              <input id="bassSlider" type="range" min="-12" max="12" step="1" value="0" class="glass-range-input">
+              <input id="bassSlider" type="range" min="-12" max="12" step="0.5" value="0" class="glass-range-input">
               <output id="bassValue">0 dB</output>
             </label>
             <label class="tuner-band">
               <span>Mid</span>
-              <input id="midSlider" type="range" min="-12" max="12" step="1" value="0" class="glass-range-input">
+              <input id="midSlider" type="range" min="-12" max="12" step="0.5" value="0" class="glass-range-input">
               <output id="midValue">0 dB</output>
             </label>
             <label class="tuner-band">
               <span>Treble</span>
-              <input id="trebleSlider" type="range" min="-12" max="12" step="1" value="0" class="glass-range-input">
+              <input id="trebleSlider" type="range" min="-12" max="12" step="0.5" value="0" class="glass-range-input">
               <output id="trebleValue">0 dB</output>
             </label>
           </div>
