@@ -31,6 +31,13 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     }
 }
 
+class LucaBridgeViewController: CAPBridgeViewController {
+    override open func capacitorDidLoad() {
+        super.capacitorDidLoad()
+        bridge?.registerPluginInstance(LucaAudioPlugin())
+    }
+}
+
 class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
     var window: UIWindow?
@@ -39,7 +46,7 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         guard let windowScene = scene as? UIWindowScene else { return }
         let window = UIWindow(windowScene: windowScene)
         window.backgroundColor = UIColor(red: 12.0/255.0, green: 13.0/255.0, blue: 17.0/255.0, alpha: 1.0)
-        let vc = CAPBridgeViewController()
+        let vc = LucaBridgeViewController()
         vc.statusBarStyle = .lightContent
         window.rootViewController = vc
         self.window = window

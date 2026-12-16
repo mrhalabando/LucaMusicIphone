@@ -1,9 +1,216 @@
 /**
- * LucaMusic HTML5 Audio Engine, Blurred Music Video Backdrop & State Controller
+ * Native Swift AVPlayer + 3-Band EQ + Hardware Volume Proxy for iOS Capacitor
+ * Exposes HTMLAudioElement-compatible events & properties so LyricsEngine, Seekbar,
+ * Visualizer, and MusicVideoBackdrop work seamlessly without WKWebView restrictions.
+ */
+class NativeAudioProxy {
+  constructor(plugin) {
+    this.plugin = plugin;
+    this.listeners = new Map();
+    this._currentTime = 0;
+    this._lastSyncAt = performance.now();
+    this._duration = 0;
+    this._paused = true;
+    this._volume = 0.8;
+    this._playbackRate = 1.0;
+    this._preservesPitch = false;
+    this._src = '';
+
+    this.onRemoteCommand = null;
+    this.onVolumeChange = null;
+    this.onSpectrum = null;
+
+    const listen = (event, handler) => {
+      if (this.plugin && typeof this.plugin.addListener === 'function') {
+        this.plugin.addListener(event, handler);
+      } else if (window.Capacitor && typeof window.Capacitor.addListener === 'function') {
+        window.Capacitor.addListener('LucaAudio', event, handler);
+      }
+    };
+
+    listen('timeUpdate', (d) => {
+      if (!d) return;
+      this._currentTime = Math.max(0, Number(d.currentTime) || 0);
+      this._lastSyncAt = performance.now();
+      if (Number.isFinite(Number(d.duration)) && Number(d.duration) > 0) {
+        this._duration = Number(d.duration);
+      }
+      if (typeof d.isPlaying === 'boolean') {
+        this._paused = !d.isPlaying;
+      }
+      if (Number.isFinite(Number(d.rate)) && Number(d.rate) > 0) {
+        this._playbackRate = Number(d.rate);
+      }
+      this._emit('timeupdate', {});
+    });
+
+    listen('loadedmetadata', (d) => {
+      if (d && Number.isFinite(Number(d.duration)) && Number(d.duration) > 0) {
+        this._duration = Number(d.duration);
+      }
+      this._emit('loadedmetadata', {});
+    });
+
+    listen('play', () => {
+      this._paused = false;
+      this._lastSyncAt = performance.now();
+      this._emit('play', {});
+    });
+
+    listen('pause', () => {
+      this._paused = true;
+      this._lastSyncAt = performance.now();
+      this._emit('pause', {});
+    });
+
+    listen('seeked', (d) => {
+      if (d && Number.isFinite(Number(d.currentTime))) {
+        this._currentTime = Math.max(0, Number(d.currentTime));
+        this._lastSyncAt = performance.now();
+      }
+      this._emit('seeked', {});
+    });
+
+    listen('ended', () => {
+      this._paused = true;
+      this._emit('ended', {});
+    });
+
+    listen('error', (d) => {
+      this._paused = true;
+      this._emit('error', d || {});
+    });
+
+    listen('remoteCommand', (d) => {
+      if (this.onRemoteCommand && d?.action) this.onRemoteCommand(d.action);
+    });
+
+    listen('volumeChange', (d) => {
+      if (d && Number.isFinite(Number(d.volume))) {
+        this._volume = Math.max(0, Math.min(1, Number(d.volume)));
+        if (this.onVolumeChange) this.onVolumeChange(this._volume);
+      }
+    });
+
+    listen('spectrum', (d) => {
+      if (this.onSpectrum && Array.isArray(d?.bins)) {
+        this.onSpectrum(d.bins);
+      }
+    });
+  }
+
+  _invoke(method, args = {}) {
+    if (this.plugin && typeof this.plugin[method] === 'function') {
+      return this.plugin[method](args);
+    }
+    if (window.Capacitor && typeof window.Capacitor.nativePromise === 'function') {
+      return window.Capacitor.nativePromise('LucaAudio', method, args);
+    }
+    return Promise.resolve({});
+  }
+
+  _emit(event, payload) {
+    const list = this.listeners.get(event);
+    if (!list) return;
+    list.forEach(fn => {
+      try { fn(payload); } catch (e) { console.warn('Audio listener error:', e); }
+    });
+  }
+
+  addEventListener(event, fn) {
+    if (!this.listeners.has(event)) this.listeners.set(event, []);
+    this.listeners.get(event).push(fn);
+  }
+
+  get src() { return this._src; }
+  set src(v) { this._src = v || ''; }
+  get paused() { return this._paused; }
+  get duration() { return this._duration; }
+  get volume() { return this._volume; }
+  set volume(v) {
+    const clamped = Math.max(0, Math.min(1, Number(v) || 0));
+    this._volume = clamped;
+    this._invoke('setVolume', { volume: clamped }).catch(() => {});
+  }
+  get playbackRate() { return this._playbackRate; }
+  set playbackRate(r) {
+    const clamped = Math.max(0.5, Math.min(2.0, Number(r) || 1.0));
+    this._playbackRate = clamped;
+    this._invoke('setRate', { rate: clamped }).catch(() => {});
+  }
+  get preservesPitch() { return this._preservesPitch; }
+  set preservesPitch(v) { this._preservesPitch = Boolean(v); }
+  get currentTime() {
+    if (this._paused) return this._currentTime;
+    const elapsedSec = Math.max(0, (performance.now() - this._lastSyncAt) / 1000) * (this._playbackRate || 1.0);
+    const est = this._currentTime + elapsedSec;
+    return this._duration > 0 ? Math.min(est, this._duration) : est;
+  }
+  set currentTime(sec) {
+    const dur = this._duration;
+    const clamped = Math.max(0, dur > 0 ? Math.min(Number(sec) || 0, dur) : (Number(sec) || 0));
+    this._currentTime = clamped;
+    this._lastSyncAt = performance.now();
+    this._invoke('seek', { time: clamped }).catch(() => {});
+  }
+
+  load() {}
+
+  async loadTrack(options) {
+    this._currentTime = 0;
+    this._lastSyncAt = performance.now();
+    this._duration = Number(options.duration) || 0;
+    this._src = options.url || '';
+    const res = await this._invoke('loadTrack', options);
+    if (res && Number.isFinite(Number(res.duration)) && Number(res.duration) > 0) {
+      this._duration = Number(res.duration);
+    }
+    return res;
+  }
+
+  setEqualizer(gains) {
+    return this._invoke('setEqualizer', {
+      bass: Number(gains?.bass) || 0,
+      mid: Number(gains?.mid) || 0,
+      treble: Number(gains?.treble) || 0
+    }).catch(() => {});
+  }
+
+  setVolumeDirect(val) {
+    const clamped = Math.max(0, Math.min(1, Number(val) || 0));
+    this._volume = clamped;
+    return this._invoke('setVolume', { volume: clamped }).catch(() => {});
+  }
+
+  getState() {
+    return this._invoke('getState', {});
+  }
+
+  play() {
+    this._paused = false;
+    this._lastSyncAt = performance.now();
+    return this._invoke('play', {});
+  }
+
+  pause() {
+    this._paused = true;
+    this._lastSyncAt = performance.now();
+    return this._invoke('pause', {});
+  }
+}
+
+/**
+ * LucaMusic HTML5 + Native iOS Audio Engine, Blurred Music Video Backdrop & State Controller
  */
 class MusicPlayer {
   constructor() {
-    this.audio = document.getElementById('audioEngine');
+    const htmlAudio = document.getElementById('audioEngine');
+    const nativePlugin = (window.Capacitor?.isNativePlatform?.() && window.Capacitor?.Plugins?.LucaAudio)
+      ? window.Capacitor.Plugins.LucaAudio
+      : null;
+    this.nativeAudio = nativePlugin ? new NativeAudioProxy(nativePlugin) : null;
+    this.audio = this.nativeAudio || htmlAudio;
+    this.expectedTrackDuration = 0;
     this.currentTrack = null;
     this.queue = [];
     this.originalQueue = [];
@@ -31,7 +238,11 @@ class MusicPlayer {
     this.initElements();
     this.bindEvents();
     this.setupSliders();
-    this.setVolume(this.volume);
+    if (this.nativeAudio) {
+      this.syncInitialHardwareVolume();
+    } else {
+      this.setVolume(this.volume);
+    }
     this.initVideoBgControls();
     this.initMiniplayerControls();
     this.initSpeedControls();
@@ -347,6 +558,41 @@ class MusicPlayer {
     }
   }
 
+  syncInitialHardwareVolume() {
+    if (!this.nativeAudio) return;
+    this.nativeAudio.getState().then((st) => {
+      if (st && Number.isFinite(Number(st.volume))) {
+        this.applyVolumeUIOnly(Number(st.volume));
+      }
+    }).catch(() => {});
+  }
+
+  applyVolumeUIOnly(val) {
+    const clamped = Math.max(0, Math.min(1, Number(val) || 0));
+    this.volume = clamped;
+    if (this.volumeFill) this.volumeFill.style.width = `${clamped * 100}%`;
+    if (clamped <= 0.004) {
+      this.isMuted = true;
+      if (this.volHighIcon) this.volHighIcon.style.display = 'none';
+      if (this.volMuteIcon) this.volMuteIcon.style.display = 'block';
+    } else {
+      this.isMuted = false;
+      if (this.volHighIcon) this.volHighIcon.style.display = 'block';
+      if (this.volMuteIcon) this.volMuteIcon.style.display = 'none';
+    }
+  }
+
+  getEffectiveDuration() {
+    const raw = Number(this.audio?.duration) || 0;
+    const exp = Number(this.expectedTrackDuration) || 0;
+    if (exp > 1) {
+      if (!Number.isFinite(raw) || raw <= 0 || raw > exp * 1.35 || raw < exp * 0.65) {
+        return exp;
+      }
+    }
+    return (Number.isFinite(raw) && raw > 0) ? raw : exp;
+  }
+
   setupSliders() {
     if (!this.seekWrapper) return;
     const calculateSeekPos = (clientX) => {
@@ -355,7 +601,8 @@ class MusicPlayer {
     };
 
     this.seekWrapper.addEventListener('pointerdown', (e) => {
-      if (!this.audio.duration) return;
+      const dur = this.getEffectiveDuration();
+      if (!dur) return;
       this.isSeeking = true;
       this.seekWrapper.classList.add('dragging');
       try {
@@ -363,15 +610,16 @@ class MusicPlayer {
       } catch (_) {}
       const pos = calculateSeekPos(e.clientX);
       this.seekFill.style.width = `${pos * 100}%`;
-      this.seekPreviewTime = pos * this.audio.duration;
+      this.seekPreviewTime = pos * dur;
       this.currentTimeElem.textContent = this.formatTime(this.seekPreviewTime);
     });
 
     this.seekWrapper.addEventListener('pointermove', (e) => {
-      if (!this.audio.duration) return;
+      const dur = this.getEffectiveDuration();
+      if (!dur) return;
       const rect = this.seekTrack.getBoundingClientRect();
       const pos = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-      const time = pos * this.audio.duration;
+      const time = pos * dur;
 
       if (this.seekTooltip) {
         this.seekTooltip.style.left = `${(e.clientX - rect.left)}px`;
@@ -388,9 +636,10 @@ class MusicPlayer {
 
     const finishSeek = (e) => {
       if (!this.isSeeking) return;
-      if (this.audio.duration && typeof e.clientX === 'number') {
+      const dur = this.getEffectiveDuration();
+      if (dur && typeof e.clientX === 'number') {
         const pos = calculateSeekPos(e.clientX);
-        this.audio.currentTime = pos * this.audio.duration;
+        this.audio.currentTime = Math.min(pos * dur, Math.max(0, dur - 0.25));
       }
       this.isSeeking = false;
       this.seekWrapper.classList.remove('dragging');
@@ -421,10 +670,34 @@ class MusicPlayer {
       this.volumeWrapper.addEventListener('pointerdown', (e) => {
         this.isChangingVolume = true;
         this.volumeWrapper.classList.add('dragging');
+        try { this.volumeWrapper.setPointerCapture(e.pointerId); } catch (_) {}
         const pos = calculateVolPos(e.clientX);
         this.setVolume(pos);
       });
 
+      this.volumeWrapper.addEventListener('pointermove', (e) => {
+        if (this.isChangingVolume) {
+          const pos = calculateVolPos(e.clientX);
+          this.setVolume(pos);
+        }
+      });
+
+      const finishVol = (e) => {
+        if (this.isChangingVolume) {
+          this.isChangingVolume = false;
+          this.volumeWrapper.classList.remove('dragging');
+          if (e.pointerId !== undefined) {
+            try {
+              if (this.volumeWrapper.hasPointerCapture(e.pointerId)) {
+                this.volumeWrapper.releasePointerCapture(e.pointerId);
+              }
+            } catch (_) {}
+          }
+        }
+      };
+
+      this.volumeWrapper.addEventListener('pointerup', finishVol);
+      this.volumeWrapper.addEventListener('pointercancel', finishVol);
       window.addEventListener('pointermove', (e) => {
         if (this.isChangingVolume) {
           const pos = calculateVolPos(e.clientX);
@@ -432,16 +705,26 @@ class MusicPlayer {
         }
       });
 
-      window.addEventListener('pointerup', () => {
-        if (this.isChangingVolume) {
-          this.isChangingVolume = false;
-          this.volumeWrapper.classList.remove('dragging');
-        }
-      });
+      window.addEventListener('pointerup', finishVol);
     }
   }
 
   bindEvents() {
+    if (this.nativeAudio) {
+      this.nativeAudio.onRemoteCommand = (action) => {
+        if (action === 'next') this.playNext();
+        else if (action === 'previous') this.playPrevious();
+      };
+      this.nativeAudio.onVolumeChange = (vol) => {
+        if (!this.isChangingVolume) {
+          this.applyVolumeUIOnly(vol);
+        }
+      };
+      this.nativeAudio.onSpectrum = (bins) => {
+        this.visualizer?.setNativeSpectrum(bins);
+      };
+    }
+
     this.audio.addEventListener('play', () => {
       this.isPlaying = true;
       this.applyPlaybackRate();
@@ -584,28 +867,49 @@ class MusicPlayer {
       if (currentSession !== this.currentPlaySession) return;
       if (!data || !data.stream_url) throw new Error('No stream URL found');
 
-      this.audio.src = data.stream_url;
-      this.audio.load();
+      const resolvedDur = Number(data.duration) || Number(track.duration) || 0;
+      this.expectedTrackDuration = resolvedDur;
+      if (resolvedDur > 0 && this.totalDurationElem) {
+        this.totalDurationElem.textContent = this.formatTime(resolvedDur);
+      }
 
-      try {
-        const playPromise = this.audio.play();
-        if (playPromise !== undefined) {
-          await playPromise;
-        }
-      } catch (primaryErr) {
-        if (primaryErr?.name === 'AbortError' || currentSession !== this.currentPlaySession) {
-          throw primaryErr;
-        }
-        if (data.hls_url && data.hls_url !== data.stream_url) {
-          console.warn('Primary MP4 audio failed, retrying native iOS HLS:', primaryErr);
-          this.audio.src = data.hls_url;
-          this.audio.load();
-          const hlsPromise = this.audio.play();
-          if (hlsPromise !== undefined) {
-            await hlsPromise;
+      if (this.nativeAudio) {
+        await this.nativeAudio.loadTrack({
+          url: data.stream_url,
+          hlsUrl: data.hls_url || '',
+          duration: resolvedDur,
+          title: track.title || data.title || 'Unknown Title',
+          artist: track.artist || data.artist || 'Unknown Artist',
+          album: track.album || 'LucaMusic',
+          artworkUrl: track.thumbnail || data.thumbnail || '',
+          autoPlay: true
+        });
+        this.nativeAudio.setEqualizer(this.equalizerGains);
+        this.applyPlaybackRate();
+      } else {
+        this.audio.src = data.stream_url;
+        this.audio.load();
+
+        try {
+          const playPromise = this.audio.play();
+          if (playPromise !== undefined) {
+            await playPromise;
           }
-        } else {
-          throw primaryErr;
+        } catch (primaryErr) {
+          if (primaryErr?.name === 'AbortError' || currentSession !== this.currentPlaySession) {
+            throw primaryErr;
+          }
+          if (data.hls_url && data.hls_url !== data.stream_url) {
+            console.warn('Primary MP4 audio failed, retrying native iOS HLS:', primaryErr);
+            this.audio.src = data.hls_url;
+            this.audio.load();
+            const hlsPromise = this.audio.play();
+            if (hlsPromise !== undefined) {
+              await hlsPromise;
+            }
+          } else {
+            throw primaryErr;
+          }
         }
       }
 
@@ -798,25 +1102,23 @@ class MusicPlayer {
 
   setVolume(val) {
     const clamped = Math.max(0, Math.min(1, Number(val) || 0));
-    this.volume = clamped;
-    try { this.audio.volume = this.sliderToGain(clamped); } catch (_) {}
-    if (this.volumeFill) this.volumeFill.style.width = `${clamped * 100}%`;
-    if (clamped <= 0.004) {
-      this.isMuted = true;
-      if (this.volHighIcon) this.volHighIcon.style.display = 'none';
-      if (this.volMuteIcon) this.volMuteIcon.style.display = 'block';
+    this.applyVolumeUIOnly(clamped);
+    if (this.nativeAudio) {
+      this.nativeAudio.setVolumeDirect(clamped);
     } else {
-      this.isMuted = false;
-      if (this.volHighIcon) this.volHighIcon.style.display = 'block';
-      if (this.volMuteIcon) this.volMuteIcon.style.display = 'none';
+      try { this.audio.volume = this.sliderToGain(clamped); } catch (_) {}
     }
   }
 
   toggleMute() {
     if (this.isMuted) {
-      this.setVolume(this.volume > 0 ? this.volume : 0.5);
+      this.setVolume(this.volume > 0.02 ? this.volume : 0.5);
     } else {
-      try { this.audio.volume = 0; } catch (_) {}
+      if (this.nativeAudio) {
+        this.nativeAudio.setVolumeDirect(0);
+      } else {
+        try { this.audio.volume = 0; } catch (_) {}
+      }
       if (this.volumeFill) this.volumeFill.style.width = '0%';
       if (this.volHighIcon) this.volHighIcon.style.display = 'none';
       if (this.volMuteIcon) this.volMuteIcon.style.display = 'block';
@@ -825,14 +1127,24 @@ class MusicPlayer {
   }
 
   onTimeUpdate() {
-    if (!this.audio.duration || this.isSeeking) return;
-    const cur = this.audio.currentTime;
-    const dur = this.audio.duration;
-    const percent = (cur / dur) * 100;
+    const dur = this.getEffectiveDuration();
+    if (!dur || this.isSeeking) return;
+    const rawCur = Number(this.audio.currentTime) || 0;
+    const rawDur = Number(this.audio.duration) || 0;
+
+    // Fallback fMP4 2x duration safeguard when running HTMLAudioElement
+    if (!this.nativeAudio && this.expectedTrackDuration > 1 && rawDur > this.expectedTrackDuration * 1.25 && rawCur >= this.expectedTrackDuration - 0.15) {
+      this.audio.pause();
+      this.onTrackEnded();
+      return;
+    }
+
+    const cur = Math.min(rawCur, dur);
+    const percent = Math.min(100, (cur / dur) * 100);
     this.seekFill.style.width = `${percent}%`;
     this.currentTimeElem.textContent = this.formatTime(cur);
     this.totalDurationElem.textContent = this.formatTime(dur);
-    if ('mediaSession' in navigator && typeof navigator.mediaSession.setPositionState === 'function') {
+    if (!this.nativeAudio && 'mediaSession' in navigator && typeof navigator.mediaSession.setPositionState === 'function') {
       try {
         navigator.mediaSession.setPositionState({
           duration: dur,
@@ -850,6 +1162,21 @@ class MusicPlayer {
 
   onAudioError(e) {
     console.warn("Audio element error:", e);
+    if (this.nativeAudio && this.currentTrack) {
+      const errSession = this.currentPlaySession;
+      this.consecutiveFailures = (this.consecutiveFailures || 0) + 1;
+      if (this.consecutiveFailures <= 2) {
+        window.app?.showToast("Unable to play track, trying next...");
+        setTimeout(() => {
+          if (errSession === this.currentPlaySession) {
+            this.playNext();
+          }
+        }, 1200);
+      } else {
+        window.app?.showToast("Playback paused. Please check connection.");
+        this.consecutiveFailures = 0;
+      }
+    }
   }
 
   updatePlayState() {
@@ -1113,6 +1440,7 @@ class MusicPlayer {
     const value = Math.max(-12, Math.min(12, Number(gain) || 0));
     this.equalizerGains[band] = value;
     this.visualizer?.setEqualizerBand(band, value);
+    this.nativeAudio?.setEqualizer(this.equalizerGains);
     if (this.equalizerSliders?.[band]) {
       this.equalizerSliders[band].value = String(value);
       this.updateRangeInputFill(this.equalizerSliders[band]);

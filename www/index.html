@@ -371,6 +371,29 @@
           </div>
           <span id="totalDuration">0:00</span>
         </div>
+
+        <div class="volume-container mobile-volume-row">
+          <button id="muteBtn" class="control-btn mute-btn" type="button" aria-label="Volume mute">
+            <svg id="volHighIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M11 5 6.5 9H3.5v6h3L11 19V5zM15 9.5a4.5 4.5 0 0 1 0 5"/>
+            </svg>
+            <svg id="volMuteIcon" style="display:none;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M11 5 6.5 9H3.5v6h3L11 19V5zM16 9.5l5 5m0-5-5 5"/>
+            </svg>
+          </button>
+          <div id="volumeWrapper" class="slider-wrapper">
+            <div id="volumeTrack" class="slider-track">
+              <div id="volumeFill" class="slider-fill" style="width:80%;">
+                <div class="slider-thumb"></div>
+              </div>
+            </div>
+          </div>
+          <span class="volume-max-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M11 5 6.5 9H3.5v6h3L11 19V5zM15 9.5a4.5 4.5 0 0 1 0 5m3-8a8.5 8.5 0 0 1 0 11"/>
+            </svg>
+          </span>
+        </div>
       </div>
 
       <!-- Utility Controls -->
@@ -399,6 +422,38 @@
               <input type="range" id="speedSlider" min="0.5" max="2.0" step="0.05" value="1.0" class="glass-range-input">
               <span class="speed-bound">2.0x</span>
             </div>
+          </div>
+        </div>
+
+        <div class="tuner-menu-container">
+          <button id="tunerBtn" class="control-btn" type="button" aria-label="Equalizer">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M5 20V14M5 10V4M12 20V12M12 8V4M19 20V16M19 12V4"/>
+              <circle cx="5" cy="12" r="2"/>
+              <circle cx="12" cy="10" r="2"/>
+              <circle cx="19" cy="14" r="2"/>
+            </svg>
+          </button>
+          <div id="tunerPopup" class="tuner-popup hidden">
+            <div class="tuner-popup-header">
+              <span class="tuner-title">Equalizer</span>
+              <button id="tunerResetBtn" class="tuner-reset-btn" type="button">Reset</button>
+            </div>
+            <label class="tuner-band">
+              <span>Bass</span>
+              <input id="bassSlider" type="range" min="-12" max="12" step="1" value="0" class="glass-range-input">
+              <output id="bassValue">0 dB</output>
+            </label>
+            <label class="tuner-band">
+              <span>Mid</span>
+              <input id="midSlider" type="range" min="-12" max="12" step="1" value="0" class="glass-range-input">
+              <output id="midValue">0 dB</output>
+            </label>
+            <label class="tuner-band">
+              <span>Treble</span>
+              <input id="trebleSlider" type="range" min="-12" max="12" step="1" value="0" class="glass-range-input">
+              <output id="trebleValue">0 dB</output>
+            </label>
           </div>
         </div>
 

@@ -43,6 +43,7 @@
   box-sizing: border-box;
   -webkit-user-select: none;
   user-select: none;
+  -webkit-tap-highlight-color: transparent;
 }
 
 input, textarea, [contenteditable="true"] {
@@ -81,6 +82,8 @@ button {
   align-items: center;
   justify-content: center;
   line-height: 1;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-touch-callout: none;
 }
 
 button svg {
@@ -638,6 +641,7 @@ button svg {
   box-shadow: var(--glass-rim);
   backdrop-filter: blur(34px) saturate(160%);
   -webkit-backdrop-filter: blur(34px) saturate(160%);
+  transition: opacity 0.24s ease, transform 0.28s var(--spring-ease);
 }
 
 .content-area::-webkit-scrollbar,
@@ -1042,6 +1046,17 @@ button svg {
   color: rgba(255, 255, 255, 0.92);
   background: transparent;
   filter: var(--glow-hover);
+}
+
+.like-btn:focus,
+.like-btn:active {
+  background: transparent !important;
+  box-shadow: none !important;
+  outline: none !important;
+}
+
+.like-btn:active {
+  transform: scale(0.9);
 }
 
 .like-btn.liked {
@@ -1505,6 +1520,17 @@ button svg {
   filter: var(--glow-hover);
 }
 
+.control-btn:focus,
+.control-btn:active {
+  background: transparent !important;
+  box-shadow: none !important;
+  outline: none !important;
+}
+
+.control-btn:active {
+  transform: scale(0.9);
+}
+
 .control-btn.active {
   color: #ffffff;
   background: transparent;
@@ -1539,6 +1565,17 @@ button svg {
   box-shadow: none;
   filter: var(--glow-hover);
   transform: scale(1.06);
+}
+
+.play-pause-btn:focus,
+.play-pause-btn:active {
+  background: transparent !important;
+  box-shadow: none !important;
+  outline: none !important;
+}
+
+.play-pause-btn:active {
+  transform: scale(0.91);
 }
 
 .play-pause-btn.active {
@@ -1647,6 +1684,25 @@ button svg {
   margin-left: 2px;
 }
 
+.volume-container.mobile-volume-row {
+  display: none;
+}
+
+.volume-max-icon {
+  display: none;
+  width: 16px;
+  height: 16px;
+  align-items: center;
+  justify-content: center;
+  color: rgba(255, 255, 255, 0.42);
+  flex-shrink: 0;
+}
+
+.volume-max-icon svg {
+  width: 14px;
+  height: 14px;
+}
+
 .speed-menu-container,
 .tuner-menu-container {
   position: relative;
@@ -1675,7 +1731,15 @@ button svg {
     0 24px 54px rgba(0, 0, 0, 0.56);
   backdrop-filter: blur(48px) saturate(180%);
   -webkit-backdrop-filter: blur(48px) saturate(180%);
-  animation: popupArrive 0.22s var(--spring-ease) both;
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+  visibility: visible;
+  pointer-events: auto;
+  will-change: transform, opacity;
+  transition:
+    opacity 0.24s var(--spring-ease),
+    transform 0.28s var(--spring-ease),
+    visibility 0s linear 0s;
 }
 
 .speed-popup {
@@ -1688,18 +1752,14 @@ button svg {
 
 .speed-popup.hidden,
 .tuner-popup.hidden {
-  display: none;
-}
-
-@keyframes popupArrive {
-  from {
-    opacity: 0;
-    transform: translateY(6px) scale(0.97);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
+  opacity: 0;
+  transform: translate3d(0, 12px, 0) scale(0.95);
+  visibility: hidden;
+  pointer-events: none;
+  transition:
+    opacity 0.2s var(--spring-ease),
+    transform 0.22s var(--spring-ease),
+    visibility 0s linear 0.22s;
 }
 
 .speed-popup-header,
@@ -2005,7 +2065,11 @@ button svg {
     border-radius: 0;
     clip-path: none;
     border: none;
-    background: rgba(12, 13, 18, 0.62);
+    background: rgba(12, 13, 18, 0.44);
+  }
+
+  #app.video-bg-active {
+    background: rgba(10, 11, 14, 0.20);
   }
 
   .art-backdrop-wrap,
@@ -2036,9 +2100,7 @@ button svg {
   .brand-name,
   .header-nav-pills,
   .header-right,
-  #miniplayerBtn,
-  .tuner-menu-container,
-  .volume-container {
+  #miniplayerBtn {
     display: none !important;
   }
 
@@ -2185,6 +2247,12 @@ button svg {
     display: inline-flex;
   }
 
+  #app.queue-open .content-area {
+    opacity: 0;
+    pointer-events: none;
+    transform: scale(0.985);
+  }
+
   .queue-drawer {
     position: absolute;
     inset: 56px 12px 0 12px;
@@ -2193,12 +2261,18 @@ button svg {
     margin-left: 0 !important;
     z-index: 30;
     border-radius: 22px;
-    background: rgba(13, 14, 19, 0.94);
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    backdrop-filter: blur(48px) saturate(180%);
-    -webkit-backdrop-filter: blur(48px) saturate(180%);
+    background: var(--glass-panel);
+    border: 1px solid var(--glass-hairline);
+    box-shadow: var(--glass-rim);
+    backdrop-filter: blur(36px) saturate(175%);
+    -webkit-backdrop-filter: blur(36px) saturate(175%);
     transform: translateY(0) scale(1);
     transform-origin: bottom center;
+  }
+
+  #app.video-bg-active .queue-drawer {
+    background: rgba(14, 15, 20, 0.22);
+    border-color: rgba(255, 255, 255, 0.11);
   }
 
   .queue-drawer.hidden {
@@ -2225,7 +2299,7 @@ button svg {
     align-items: center;
     padding: 10px;
     border-radius: 14px;
-    background: rgba(255, 255, 255, 0.045);
+    background: rgba(255, 255, 255, 0.04);
     border: 1px solid rgba(255, 255, 255, 0.08);
   }
 
@@ -2269,10 +2343,17 @@ button svg {
     flex-direction: column;
     align-items: stretch;
     gap: 6px;
-    background: rgba(16, 17, 23, 0.76);
+    background: rgba(16, 17, 22, 0.34);
     border: 1px solid rgba(255, 255, 255, 0.11);
-    backdrop-filter: blur(48px) saturate(180%);
-    -webkit-backdrop-filter: blur(48px) saturate(180%);
+    box-shadow: var(--glass-rim);
+    backdrop-filter: blur(44px) saturate(185%);
+    -webkit-backdrop-filter: blur(44px) saturate(185%);
+    transition: background 0.5s ease;
+  }
+
+  #app.video-bg-active .player-bar {
+    background: rgba(14, 15, 20, 0.22);
+    border-color: rgba(255, 255, 255, 0.12);
   }
 
   .player-track-info {
@@ -2300,29 +2381,58 @@ button svg {
     gap: 4px;
   }
 
+  .volume-container.mobile-volume-row {
+    display: flex;
+    width: 100%;
+    margin: 0;
+    gap: 8px;
+    padding: 0 2px;
+  }
+
+  .volume-container.mobile-volume-row .mute-btn {
+    width: 24px;
+    height: 24px;
+    color: rgba(255, 255, 255, 0.48);
+  }
+
+  .volume-container.mobile-volume-row .mute-btn svg {
+    width: 14px;
+    height: 14px;
+  }
+
+  .volume-max-icon {
+    display: inline-flex;
+  }
+
   .player-right {
     position: static;
-    justify-content: space-around;
-    padding-top: 4px;
+    justify-content: space-between;
+    padding: 4px 10px 0;
     border-top: 1px solid rgba(255, 255, 255, 0.06);
   }
 
-  .speed-menu-container {
+  .speed-menu-container,
+  .tuner-menu-container {
     position: static;
   }
 
-  .speed-popup {
+  .speed-popup,
+  .tuner-popup {
     position: fixed;
     left: 14px;
     right: 14px;
-    bottom: calc(env(safe-area-inset-bottom, 10px) + 186px);
+    bottom: calc(env(safe-area-inset-bottom, 10px) + 216px);
     width: auto;
-    transform: none;
     z-index: 90;
-    background: rgba(15, 16, 22, 0.94);
+    background: rgba(16, 17, 22, 0.56);
     border: 1px solid rgba(255, 255, 255, 0.14);
     backdrop-filter: blur(44px) saturate(185%);
     -webkit-backdrop-filter: blur(44px) saturate(185%);
+  }
+
+  #app.video-bg-active .speed-popup,
+  #app.video-bg-active .tuner-popup {
+    background: rgba(14, 15, 20, 0.42);
   }
 
   .slider-wrapper {
@@ -2331,7 +2441,7 @@ button svg {
   }
 
   .toast-container {
-    bottom: calc(env(safe-area-inset-bottom, 10px) + 188px);
+    bottom: calc(env(safe-area-inset-bottom, 10px) + 218px);
     max-width: calc(100vw - 28px);
   }
 
@@ -2390,6 +2500,22 @@ button svg {
   .lyric-line.active {
     opacity: 1;
     transform: translateZ(0) scale(1.015);
+  }
+}
+
+@media (hover: none) {
+  .control-btn:hover,
+  .play-pause-btn:hover,
+  .like-btn:hover {
+    background: transparent;
+    box-shadow: none;
+    filter: none;
+    transform: none;
+  }
+  .control-btn.active,
+  .play-pause-btn.active,
+  .like-btn.liked {
+    filter: var(--glow-active);
   }
 }
 

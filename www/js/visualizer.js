@@ -15,6 +15,8 @@ class AudioVisualizer {
     this.numPoints = 24;
     this.smoothedPrimary = new Float32Array(this.numPoints);
     this.smoothedSecondary = new Float32Array(this.numPoints);
+    this.nativeSpectrum = null;
+    this.lastNativeSpectrumAt = 0;
     this.phase = 0;
 
     document.addEventListener('visibilitychange', () => {
@@ -31,6 +33,13 @@ class AudioVisualizer {
   setEqualizerBand(name, gain) {
     if (name in this.equalizerGains) {
       this.equalizerGains[name] = Math.max(-12, Math.min(12, Number(gain) || 0));
+    }
+  }
+
+  setNativeSpectrum(bins) {
+    if (Array.isArray(bins) && bins.length > 0) {
+      this.nativeSpectrum = bins;
+      this.lastNativeSpectrumAt = performance.now();
     }
   }
 
@@ -110,6 +119,7 @@ class AudioVisualizer {
     const baseY = height - 3;
     const maxAmp = height - 7;
     const n = this.numPoints;
+    const useNative = Boolean(this.nativeSpectrum && (performance.now() - this.lastNativeSpectrumAt) < 400);
 
     const primaryPts = [];
     const secondaryPts = [];
@@ -119,15 +129,34 @@ class AudioVisualizer {
       const x = t * width;
       const edgeWindow = Math.pow(Math.sin(t * Math.PI), 0.55);
 
-      const waveA = 0.5 + 0.5 * Math.sin(this.phase * 1.4 + t * Math.PI * 3.2);
-      const waveB = 0.5 + 0.5 * Math.cos(this.phase * 2.1 - t * Math.PI * 4.5);
-      const pulse = 0.72 + 0.28 * Math.sin(this.phase * 0.85);
+      let target1 = 0;
+      let target2 = 0;
 
-      const target1 = (0.34 + 0.52 * waveA * pulse) * edgeWindow;
-      const target2 = (0.28 + 0.44 * waveB * pulse) * edgeWindow;
+      if (useNative) {
+        const bins = this.nativeSpectrum;
+        const normPos = 1 - Math.abs(t * 2 - 1);
+        const fIdx = normPos * (bins.length - 1);
+        const i0 = Math.floor(fIdx);
+        const i1 = Math.min(bins.length - 1, i0 + 1);
+        const frac = fIdx - i0;
+        const specVal = (Number(bins[i0]) || 0) * (1 - frac) + (Number(bins[i1]) || 0) * frac;
 
-      this.smoothedPrimary[i] += (target1 - this.smoothedPrimary[i]) * 0.22;
-      this.smoothedSecondary[i] += (target2 - this.smoothedSecondary[i]) * 0.16;
+        const offsetIdx = (i * 5) % bins.length;
+        const secSpec = Number(bins[offsetIdx]) || 0;
+        const ripple = 0.85 + 0.15 * Math.sin(this.phase + t * Math.PI * 3);
+
+        target1 = Math.min(1, specVal * 1.12 * ripple) * edgeWindow;
+        target2 = Math.min(1, secSpec * 0.92 * (0.85 + 0.15 * Math.cos(this.phase * 1.3 - t * 4))) * edgeWindow;
+      } else {
+        const waveA = 0.5 + 0.5 * Math.sin(this.phase * 1.4 + t * Math.PI * 3.2);
+        const waveB = 0.5 + 0.5 * Math.cos(this.phase * 2.1 - t * Math.PI * 4.5);
+        const pulse = 0.72 + 0.28 * Math.sin(this.phase * 0.85);
+        target1 = (0.34 + 0.52 * waveA * pulse) * edgeWindow;
+        target2 = (0.28 + 0.44 * waveB * pulse) * edgeWindow;
+      }
+
+      this.smoothedPrimary[i] += (target1 - this.smoothedPrimary[i]) * (useNative ? 0.30 : 0.22);
+      this.smoothedSecondary[i] += (target2 - this.smoothedSecondary[i]) * (useNative ? 0.22 : 0.16);
 
       primaryPts.push({
         x,

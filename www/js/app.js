@@ -262,12 +262,15 @@ class App {
     // Toggle queue drawer with smooth animation
     this.queueToggleBtn?.addEventListener('click', () => {
       this.queueDrawer.classList.toggle('hidden');
-      this.queueToggleBtn.classList.toggle('active', !this.queueDrawer.classList.contains('hidden'));
+      const isOpen = !this.queueDrawer.classList.contains('hidden');
+      this.queueToggleBtn.classList.toggle('active', isOpen);
+      document.getElementById('app')?.classList.toggle('queue-open', isOpen);
     });
 
     document.getElementById('queueCloseBtn')?.addEventListener('click', () => {
       this.queueDrawer?.classList.add('hidden');
       this.queueToggleBtn?.classList.remove('active');
+      document.getElementById('app')?.classList.remove('queue-open');
     });
 
     // Import desktop library JSON onto iPhone
@@ -571,6 +574,7 @@ class App {
     if (window.innerWidth <= 860 && this.queueDrawer && !this.queueDrawer.classList.contains('hidden')) {
       this.queueDrawer.classList.add('hidden');
       this.queueToggleBtn?.classList.remove('active');
+      document.getElementById('app')?.classList.remove('queue-open');
     }
     if (viewName !== 'lyrics') {
       this.lastMainView = viewName;

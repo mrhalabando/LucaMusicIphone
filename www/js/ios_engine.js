@@ -646,7 +646,7 @@
     return null;
   }
 
-  function pickBestAudioUrl(playerData) {
+  function pickBestAudioFormat(playerData) {
     const sd = playerData?.streamingData;
     if (!sd) return null;
     const adaptive = (sd.adaptiveFormats || []).filter(f => f.url && (!f.mimeType || f.mimeType.startsWith('audio/')));
@@ -654,14 +654,14 @@
     const mp4Audio = adaptive
       .filter(f => (f.mimeType || '').includes('audio/mp4'))
       .sort((a, b) => (b.averageBitrate || b.bitrate || 0) - (a.averageBitrate || a.bitrate || 0));
-    if (mp4Audio.length > 0) return mp4Audio[0].url;
+    if (mp4Audio.length > 0) return mp4Audio[0];
 
-    if (sd.hlsManifestUrl) return sd.hlsManifestUrl;
+    if (sd.hlsManifestUrl) return { url: sd.hlsManifestUrl, approxDurationMs: 0 };
 
     const muxedMp4 = (sd.formats || []).filter(f => f.url && (f.mimeType || '').includes('video/mp4'));
-    if (muxedMp4.length > 0) return muxedMp4[0].url;
+    if (muxedMp4.length > 0) return muxedMp4[0];
 
-    if (adaptive.length > 0) return adaptive[0].url;
+    if (adaptive.length > 0) return adaptive[0];
     return null;
   }
 
@@ -720,14 +720,17 @@
       throw new Error('Could not resolve audio stream');
     }
 
-    const streamUrl = pickBestAudioUrl(payload);
+    const bestFmt = pickBestAudioFormat(payload);
+    const streamUrl = bestFmt?.url || null;
     const hlsUrl = payload?.streamingData?.hlsManifestUrl || '';
     if (!streamUrl && !hlsUrl) {
       throw new Error('No playable iOS audio format found');
     }
 
     const vd = payload.videoDetails || {};
-    const dur = parseInt(vd.lengthSeconds, 10) || 0;
+    const formatDur = Number(bestFmt?.approxDurationMs) > 0 ? Number(bestFmt.approxDurationMs) / 1000 : 0;
+    const detailDur = parseInt(vd.lengthSeconds, 10) || 0;
+    const dur = formatDur > 0 ? Math.round(formatDur * 100) / 100 : detailDur;
     const res = {
       id: targetId,
       stream_url: streamUrl || hlsUrl,
@@ -735,7 +738,7 @@
       title: vd.title || title || 'Unknown Title',
       artist: vd.author || artist || 'Unknown Artist',
       duration: dur,
-      duration_formatted: formatDuration(dur),
+      duration_formatted: formatDuration(Math.round(dur)),
       thumbnail: cleanThumbnail(vd.thumbnail?.thumbnails, targetId),
       expires_at: now + CACHE_TTL_MS
     };
