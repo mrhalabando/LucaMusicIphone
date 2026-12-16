@@ -16,7 +16,7 @@ workflows:
 
       - name: Sync web assets to iOS
         script: |
-          npx cap sync ios
+          npx cap copy ios
 
       - name: Install CocoaPods dependencies
         script: |
@@ -32,6 +32,8 @@ workflows:
             -configuration Release \
             -sdk iphoneos \
             -derivedDataPath ../../build \
+            IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+            ENABLE_USER_SCRIPT_SANDBOXING=NO \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
