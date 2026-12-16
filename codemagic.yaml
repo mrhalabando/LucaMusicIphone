@@ -1,0 +1,49 @@
+workflows:
+  lucamusic-ios-ipa:
+    name: Build LucaMusic iOS IPA
+    max_build_duration: 30
+    instance_type: mac_mini_m2
+
+    environment:
+      node: 20
+      xcode: latest
+      cocoapods: default
+
+    scripts:
+      - name: Install Capacitor dependencies
+        script: |
+          npm install --no-audit --no-fund
+
+      - name: Sync web assets to iOS
+        script: |
+          npx cap sync ios
+
+      - name: Install CocoaPods dependencies
+        script: |
+          cd ios/App
+          pod install
+
+      - name: Compile unsigned iPhone Release bundle
+        script: |
+          cd ios/App
+          xcodebuild \
+            -workspace App.xcworkspace \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath ../../build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            ONLY_ACTIVE_ARCH=NO
+
+      - name: Package LucaMusic.ipa
+        script: |
+          mkdir -p out/Payload
+          cp -R build/Build/Products/Release-iphoneos/App.app out/Payload/App.app
+          cd out
+          zip -r -y ../LucaMusic.ipa Payload
+          ls -lh ../LucaMusic.ipa
+
+    artifacts:
+      - LucaMusic.ipa
