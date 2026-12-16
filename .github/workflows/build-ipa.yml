@@ -8,7 +8,7 @@ on:
 jobs:
   build-ipa:
     name: Compile Unsigned LucaMusic.ipa
-    runs-on: macos-latest
+    runs-on: macos-15-intel
 
     steps:
       - name: Checkout repository
