@@ -155,12 +155,42 @@
       reqPayload.data = bodyString;
     }
 
-    const wrapCapResponse = (res) => ({
+    const wrapEphemeralResponse = (res) => ({
       ok: res.status >= 200 && res.status < 300,
       status: res.status,
       json: async () => (typeof res.data === 'string' ? JSON.parse(res.data) : res.data),
       text: async () => (typeof res.data === 'string' ? res.data : JSON.stringify(res.data))
     });
+
+    // Prefer cookie-free ephemeral native URLSession inside LucaAudio so poisoned shared cookies never break YouTube
+    const lucaPlugin = cap?.Plugins?.LucaAudio;
+    if (cap?.isNativePlatform?.()) {
+      const ephPayload = {
+        url,
+        method,
+        headers,
+        timeoutMs: options.timeoutMs || 10000
+      };
+      if (bodyString !== undefined) {
+        ephPayload.data = bodyString;
+      }
+      if (lucaPlugin && typeof lucaPlugin.httpRequest === 'function') {
+        const res = await lucaPlugin.httpRequest(ephPayload);
+        return wrapEphemeralResponse(res);
+      }
+      if (typeof cap.nativePromise === 'function') {
+        try {
+          const res = await cap.nativePromise('LucaAudio', 'httpRequest', ephPayload);
+          return wrapEphemeralResponse(res);
+        } catch (err) {
+          if (!/not implemented|unimplemented/i.test(String(err?.message || ''))) {
+            throw err;
+          }
+        }
+      }
+    }
+
+    const wrapCapResponse = wrapEphemeralResponse;
 
     if (cap && typeof cap.nativePromise === 'function' && cap.isNativePlatform?.()) {
       const res = await cap.nativePromise('CapacitorHttp', 'request', reqPayload);
@@ -554,13 +584,55 @@
       return cachedVisitorData;
     }
 
-    // 1. Primary: YouTube InnerTube visitor_id endpoint (pure valid JSON — CapacitorHttp on iOS parses cleanly!)
+    const visionUa = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15';
+
+    // 1. Primary: VISIONOS-native visitor_id endpoint (matches VISIONOS player requests 1:1)
     try {
       const resp = await nativeRequest('https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15'
+          'User-Agent': visionUa,
+          'X-YouTube-Client-Name': '101',
+          'X-YouTube-Client-Version': '1.02'
+        },
+        data: {
+          context: {
+            client: {
+              clientName: 'VISIONOS',
+              clientVersion: '1.02',
+              deviceMake: 'Apple',
+              deviceModel: 'RealityDevice17,1',
+              userAgent: visionUa,
+              osName: 'visionOS',
+              osVersion: '26.5.23O471',
+              hl: 'en',
+              gl: 'US'
+            }
+          }
+        },
+        timeoutMs: 6000
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        const vd = data?.responseContext?.visitorData || '';
+        if (vd) {
+          cachedVisitorData = vd;
+          visitorDataExpiresAt = now + VISITOR_TTL_MS;
+          return cachedVisitorData;
+        }
+      }
+    } catch (e) {
+      console.warn('VISIONOS visitor_id endpoint failed:', e);
+    }
+
+    // 2. Fallback: YouTube InnerTube WEB visitor_id endpoint
+    try {
+      const resp = await nativeRequest('https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': visionUa
         },
         data: {
           context: {
@@ -709,6 +781,7 @@
     const vd = await getVisitorData(forceFreshVisitor);
     const profiles = buildPlayerClients(vd);
     let sawAuthError = false;
+    const reasons = [];
     for (const profile of profiles) {
       try {
         const resp = await nativeRequest('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
@@ -725,26 +798,39 @@
           },
           timeoutMs: 9000
         });
-        if (!resp.ok) continue;
+        if (!resp.ok) {
+          reasons.push(`${profile.name}:HTTP${resp.status}`);
+          continue;
+        }
         const data = await resp.json();
         const sd = data?.streamingData;
         const playStatus = data?.playabilityStatus?.status;
         if (playStatus === 'LOGIN_REQUIRED') sawAuthError = true;
         if (playStatus === 'OK' && sd && (sd.adaptiveFormats?.length || sd.formats?.length || sd.hlsManifestUrl)) {
           const picked = pickBestAudioFormat(data);
-          if (!picked) continue;
+          if (!picked) {
+            reasons.push(`${profile.name}:no-fmt`);
+            continue;
+          }
           if (profile.name === 'IOS' && !sd.hlsManifestUrl && picked.url) {
             const ok = await probeStreamUrlReachable(picked.url, profile.headers['User-Agent'] || '');
-            if (!ok) continue;
+            if (!ok) {
+              reasons.push('IOS:probe403');
+              continue;
+            }
           }
           return { data, userAgent: profile.headers['User-Agent'] || '' };
+        } else {
+          reasons.push(`${profile.name}:${playStatus || 'NO_SD'}`);
         }
-      } catch (_) {}
+      } catch (err) {
+        reasons.push(`${profile.name}:${err?.message || 'err'}`);
+      }
     }
     if (retryFreshVisitor && !forceFreshVisitor && (sawAuthError || vd)) {
       return fetchPlayerPayload(videoId, { retryFreshVisitor: false, forceFreshVisitor: true });
     }
-    return null;
+    return { data: null, reason: reasons.join(', ') };
   }
 
   function pickBestAudioFormat(playerData) {
@@ -813,7 +899,8 @@
       });
     }
 
-    if (!payloadWrap && (title || artist)) {
+    let lastReason = payloadWrap?.reason || '';
+    if (!payloadWrap?.data && (title || artist)) {
       const cleanT = title.replace(/\(.*?\)|\[.*?\]/g, '').trim();
       const hits = await searchTracks(`${cleanT || title} ${artist}`.trim());
       for (const hit of hits.slice(0, 3)) {
@@ -822,18 +909,19 @@
           retryFreshVisitor: false,
           forceFreshVisitor: forceFresh
         });
-        if (alt) {
+        if (alt?.data) {
           targetId = hit.id;
           payloadWrap = alt;
           break;
         }
+        if (alt?.reason) lastReason = alt.reason;
       }
     }
 
     const payload = payloadWrap?.data || null;
     const resolvedUserAgent = payloadWrap?.userAgent || '';
     if (!payload) {
-      throw new Error('Could not resolve audio stream');
+      throw new Error(`Could not resolve stream (${lastReason || 'unknown'})`);
     }
 
     const bestFmt = pickBestAudioFormat(payload);

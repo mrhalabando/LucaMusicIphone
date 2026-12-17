@@ -229,6 +229,12 @@ class NativeAudioProxy {
     return this._invoke('setVolume', { volume: clamped, isDragging: Boolean(isDragging) }).catch(() => {});
   }
 
+  hasCachedTrack(videoId) {
+    return this._invoke('hasCachedTrack', { videoId: String(videoId || '') })
+      .then(r => Boolean(r?.cached))
+      .catch(() => false);
+  }
+
   getState() {
     return this._invoke('getState', {});
   }
@@ -1442,33 +1448,65 @@ class MusicPlayer {
     try {
       const freshQuery = forceFresh ? '&fresh=1' : '';
       const streamUrl = `/api/stream/${encodeURIComponent(videoId)}?title=${titleParam}&artist=${artistParam}${freshQuery}`;
-      const resp = await new Promise((resolve, reject) => {
-        let done = false;
-        const timer = setTimeout(() => {
-          if (!done) {
-            done = true;
-            reject(new Error('Stream resolution timed out'));
-          }
-        }, 15000);
-        fetch(streamUrl).then(
-          (r) => {
+      let data = null;
+      let streamResolveErr = '';
+      try {
+        const resp = await new Promise((resolve, reject) => {
+          let done = false;
+          const timer = setTimeout(() => {
             if (!done) {
               done = true;
-              clearTimeout(timer);
-              resolve(r);
+              reject(new Error('Stream resolution timed out'));
             }
-          },
-          (err) => {
-            if (!done) {
-              done = true;
-              clearTimeout(timer);
-              reject(err);
+          }, 15000);
+          fetch(streamUrl).then(
+            (r) => {
+              if (!done) {
+                done = true;
+                clearTimeout(timer);
+                resolve(r);
+              }
+            },
+            (err) => {
+              if (!done) {
+                done = true;
+                clearTimeout(timer);
+                reject(err);
+              }
             }
+          );
+        });
+        if (!resp.ok) {
+          let errDetail = `HTTP ${resp.status}`;
+          try {
+            const errJson = await resp.json();
+            if (errJson?.detail) errDetail = errJson.detail;
+          } catch (_) {}
+          throw new Error(errDetail);
+        }
+        data = await resp.json();
+      } catch (resolveErr) {
+        streamResolveErr = resolveErr?.message || 'Stream resolution failed';
+        if (this.nativeAudio && !forceFresh) {
+          const hasLocal = await this.nativeAudio.hasCachedTrack(videoId);
+          if (hasLocal) {
+            data = {
+              id: videoId,
+              stream_url: 'cached://local',
+              hls_url: '',
+              user_agent: '',
+              contentLength: 0,
+              duration: Number(track.duration) || 0,
+              title: track.title,
+              artist: track.artist,
+              thumbnail: track.thumbnail || track.thumbnail_url || ''
+            };
           }
-        );
-      });
-      if (!resp.ok) throw new Error('Stream resolution failed');
-      const data = await resp.json();
+        }
+        if (!data) {
+          throw new Error(streamResolveErr);
+        }
+      }
 
       if (currentSession !== this.currentPlaySession) return;
       if (!data || !data.stream_url) throw new Error('No stream URL found');
@@ -1561,9 +1599,10 @@ class MusicPlayer {
 
       console.error("Stream play failed for track:", track, err);
       this.consecutiveFailures = (this.consecutiveFailures || 0) + 1;
+      const shortReason = String(err?.message || '').replace(/\s+/g, ' ').trim().slice(0, 48);
 
       if (this.consecutiveFailures <= 2) {
-        window.app?.showToast("Unable to play track, trying next...");
+        window.app?.showToast(shortReason ? `Unable to play (${shortReason}), trying next...` : "Unable to play track, trying next...");
         setTimeout(() => {
           if (currentSession === this.currentPlaySession) {
             this.playNext();
@@ -1875,8 +1914,9 @@ class MusicPlayer {
         return;
       }
       this.consecutiveFailures = (this.consecutiveFailures || 0) + 1;
+      const shortReason = String(e?.message || '').replace(/\s+/g, ' ').trim().slice(0, 48);
       if (this.consecutiveFailures <= 2) {
-        window.app?.showToast("Unable to play track, trying next...");
+        window.app?.showToast(shortReason ? `Unable to play (${shortReason}), trying next...` : "Unable to play track, trying next...");
         setTimeout(() => {
           if (errSession === this.currentPlaySession) {
             this.playNext();

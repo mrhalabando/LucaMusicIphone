@@ -246,7 +246,9 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "setVolume", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setVisualizerActive", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "getState", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "haptic", returnType: CAPPluginReturnPromise)
+        CAPPluginMethod(name: "haptic", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "httpRequest", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "hasCachedTrack", returnType: CAPPluginReturnPromise)
     ]
 
     // Persistent Single-Graph AVAudioEngine Pipeline (never torn down on track change, speed, or EQ)
@@ -290,14 +292,29 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
     private let maxScheduledBuffers = 18
     private var playbackToken: Int = 0
 
-    // Cache & Networking
+    // Cache & Networking (strictly ephemeral, zero shared cookie/cache persistence)
     private lazy var downloadSession: URLSession = {
-        let cfg = URLSessionConfiguration.default
+        let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 15
         cfg.timeoutIntervalForResource = 45
         cfg.httpMaximumConnectionsPerHost = 6
         cfg.urlCache = nil
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.httpCookieStorage = nil
+        return URLSession(configuration: cfg)
+    }()
+    private lazy var ephemeralHttpSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 12
+        cfg.timeoutIntervalForResource = 20
+        cfg.httpMaximumConnectionsPerHost = 6
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.httpCookieStorage = nil
         return URLSession(configuration: cfg)
     }()
     private let cacheDir: URL = {
@@ -359,6 +376,15 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
     // MARK: - Lifecycle
 
     override public func load() {
+        // Purge any poisoned YouTube/Google cookies left by CapacitorHttp / URLSession.shared
+        if let cookies = HTTPCookieStorage.shared.cookies {
+            for cookie in cookies {
+                let dom = cookie.domain.lowercased()
+                if dom.contains("youtube") || dom.contains("googlevideo") || dom.contains("google.") {
+                    HTTPCookieStorage.shared.deleteCookie(cookie)
+                }
+            }
+        }
         configureAudioSession()
         let initialHwVol = max(0.0, min(1.0, AVAudioSession.sharedInstance().outputVolume))
         currentVolume = initialHwVol * volumeBoostThreshold
@@ -1920,6 +1946,17 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
                 "duration": self.effectiveDuration()
             ])
 
+            if urlStr == "cached://local" {
+                let localURL = self.cachedFileURL(forKey: key)
+                if self.isCacheValid(at: localURL) {
+                    self.touchCacheFile(localURL)
+                    self.openAndPlayLocalFile(localURL, generation: gen)
+                } else {
+                    self.notifyListeners("error", data: ["message": "Cached track missing"])
+                }
+                return
+            }
+
             if self.shouldStreamViaFallback(url: url, contentLength: contentLen) {
                 self.startFallbackPlayer(url, generation: gen)
                 return
@@ -2123,5 +2160,58 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             }
             call.resolve(["ok": true])
         }
+    }
+
+    @objc func httpRequest(_ call: CAPPluginCall) {
+        guard let urlStr = call.getString("url"), let url = URL(string: urlStr) else {
+            call.reject("Invalid URL")
+            return
+        }
+        let method = (call.getString("method") ?? "GET").uppercased()
+        let timeoutMs = call.getDouble("timeoutMs") ?? 10000.0
+        let headersObj = call.getObject("headers") ?? [:]
+        let bodyStr = call.getString("data")
+
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.timeoutInterval = max(2.0, min(30.0, timeoutMs / 1000.0))
+        req.httpShouldHandleCookies = false
+        for (k, v) in headersObj {
+            if let strVal = v as? String {
+                req.setValue(strVal, forHTTPHeaderField: k)
+            }
+        }
+        if let bodyStr = bodyStr {
+            req.httpBody = bodyStr.data(using: .utf8)
+        }
+
+        let task = ephemeralHttpSession.dataTask(with: req) { data, response, error in
+            if let error = error {
+                call.reject(error.localizedDescription)
+                return
+            }
+            guard let http = response as? HTTPURLResponse else {
+                call.reject("No HTTP response")
+                return
+            }
+            let rawData = data ?? Data()
+            let textBody = String(data: rawData, encoding: .utf8) ?? ""
+            call.resolve([
+                "status": http.statusCode,
+                "data": textBody
+            ])
+        }
+        task.resume()
+    }
+
+    @objc func hasCachedTrack(_ call: CAPPluginCall) {
+        let videoId = call.getString("videoId") ?? ""
+        guard !videoId.isEmpty else {
+            call.resolve(["cached": false])
+            return
+        }
+        let key = cacheKey(videoId: videoId, urlStr: "")
+        let valid = isCacheValid(at: cachedFileURL(forKey: key))
+        call.resolve(["cached": valid])
     }
 }
