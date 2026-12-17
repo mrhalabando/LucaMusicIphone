@@ -337,12 +337,19 @@
               <path d="M6 6h2v12H6V6zm3.5 6 8.5 6V6l-8.5 6z"/>
             </svg>
           </button>
-          <button id="playPauseBtn" class="play-pause-btn" type="button">
-            <svg id="playIcon" viewBox="0 0 24 24" fill="currentColor">
-              <path d="M7.5 5v14l11-7-11-7z"/>
-            </svg>
-            <svg id="pauseIcon" style="display:none;" viewBox="0 0 24 24" fill="currentColor">
-              <path d="M7 5h3.5v14H7V5zm6.5 0H17v14h-3.5V5z"/>
+          <button id="playPauseBtn" class="play-pause-btn" type="button" aria-label="Play or pause">
+            <span id="playPauseLiquidRipple" class="play-pause-liquid-ripple" aria-hidden="true"></span>
+            <svg id="playPauseMorphSvg" class="play-pause-morph-svg" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <defs>
+                <filter id="playPauseLiquidFilter" x="-45%" y="-45%" width="190%" height="190%" color-interpolation-filters="sRGB">
+                  <feGaussianBlur id="playPauseLiquidBlur" in="SourceGraphic" stdDeviation="0" result="blur"/>
+                  <feColorMatrix in="blur" mode="matrix" values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 20 -8.5" result="goo"/>
+                </filter>
+              </defs>
+              <g id="playPauseLiquidGroup">
+                <path id="playPauseMorphLeft" d="M 7.5 5 L 18.5 12 L 7.5 19 Z"/>
+                <path id="playPauseMorphRight" d=""/>
+              </g>
             </svg>
           </button>
           <button id="nextBtn" class="control-btn" type="button">

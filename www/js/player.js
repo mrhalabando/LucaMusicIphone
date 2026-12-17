@@ -339,6 +339,21 @@ class MusicPlayer {
     this.playPauseBtn = document.getElementById('playPauseBtn');
     this.playIcon = document.getElementById('playIcon');
     this.pauseIcon = document.getElementById('pauseIcon');
+    this.playPauseMorphSvg = document.getElementById('playPauseMorphSvg');
+    this.playPauseLiquidGroup = document.getElementById('playPauseLiquidGroup');
+    this.playPauseLiquidBlur = document.getElementById('playPauseLiquidBlur');
+    this.playPauseMorphLeft = document.getElementById('playPauseMorphLeft');
+    this.playPauseMorphRight = document.getElementById('playPauseMorphRight');
+    this.playPauseLiquidRipple = document.getElementById('playPauseLiquidRipple');
+    this._ppMorphPos = 0;
+    this._ppMorphVel = 0;
+    this._ppMorphTarget = 0;
+    this._ppMorphDir = 1;
+    this._ppMorphRaf = null;
+    this._ppMorphLastTs = 0;
+    this._ppMorphInitialized = true;
+    this._ppRippleTimer = null;
+    this.renderPlayPauseMorph(0, 0, 1);
     this.shuffleBtn = document.getElementById('shuffleBtn');
     this.prevBtn = document.getElementById('prevBtn');
     this.nextBtn = document.getElementById('nextBtn');
@@ -1316,7 +1331,11 @@ class MusicPlayer {
     this.audio.addEventListener('ended', () => this.onTrackEnded());
     this.audio.addEventListener('error', (e) => this.onAudioError(e));
 
-    this.playPauseBtn.addEventListener('click', () => this.togglePlay());
+    this.playPauseBtn.addEventListener('click', () => {
+      this.nativeAudio?.haptic?.('light');
+      this.triggerPlayPauseRipple();
+      this.togglePlay();
+    });
     if (this.shuffleBtn) {
       this.shuffleBtn.addEventListener('click', () => this.toggleShuffle());
     }
@@ -1939,17 +1958,200 @@ class MusicPlayer {
     }
   }
 
+  triggerPlayPauseRipple() {
+    const el = this.playPauseLiquidRipple;
+    if (!el) return;
+    el.classList.remove('pulsing');
+    void el.offsetWidth;
+    el.classList.add('pulsing');
+    if (this._ppRippleTimer) clearTimeout(this._ppRippleTimer);
+    this._ppRippleTimer = setTimeout(() => {
+      el.classList.remove('pulsing');
+      this._ppRippleTimer = null;
+    }, 440);
+  }
+
+  renderPlayPauseMorph(t, vel = 0, dir = 1) {
+    const left = this.playPauseMorphLeft;
+    const right = this.playPauseMorphRight;
+    const group = this.playPauseLiquidGroup;
+    const blur = this.playPauseLiquidBlur;
+    if (!left || !right || !group) return;
+
+    const u = Math.max(0, Math.min(1, Number(t) || 0));
+    const clampedT = Math.max(-0.08, Math.min(1.08, Number(t) || 0));
+    const velAbs = Math.abs(Number(vel) || 0);
+
+    // At exact rest, restore crisp zero-overhead native SVG vector geometry
+    if (Math.abs(clampedT) < 0.002 && velAbs < 0.02) {
+      left.setAttribute('d', 'M 7.5 5 L 18.5 12 L 7.5 19 Z');
+      right.setAttribute('d', '');
+      group.removeAttribute('filter');
+      group.removeAttribute('transform');
+      if (blur) blur.setAttribute('stdDeviation', '0');
+      return;
+    }
+
+    if (Math.abs(clampedT - 1) < 0.002 && velAbs < 0.02) {
+      left.setAttribute('d', 'M 7 5 L 10.5 5 L 10.5 19 L 7 19 Z');
+      right.setAttribute('d', 'M 13.5 5 L 17 5 L 17 19 L 13.5 19 Z');
+      group.removeAttribute('filter');
+      group.removeAttribute('transform');
+      if (blur) blur.setAttribute('stdDeviation', '0');
+      return;
+    }
+
+    const lerp = (a, b, s) => a + (b - a) * s;
+    const fmt = (n) => n.toFixed(2);
+    const liquidPhase = Math.sin(Math.PI * u);
+
+    // Left shape morphs from left half of Play triangle to left Pause bar
+    const lTopLeftX = lerp(7.5, 7.0, clampedT);
+    const lTopLeftY = lerp(5.0, 5.0, clampedT);
+    const lTopRightX = lerp(13.15, 10.5, clampedT);
+    const lTopRightY = lerp(8.6, 5.0, clampedT);
+    const lBotRightX = lerp(13.15, 10.5, clampedT);
+    const lBotRightY = lerp(15.4, 19.0, clampedT);
+    const lBotLeftX = lerp(7.5, 7.0, clampedT);
+    const lBotLeftY = lerp(19.0, 19.0, clampedT);
+
+    // Right shape morphs from right half of Play triangle to right Pause bar
+    const rTopLeftX = lerp(12.85, 13.5, clampedT);
+    const rTopLeftY = lerp(8.4, 5.0, clampedT);
+    const rTopRightX = lerp(18.5, 17.0, clampedT);
+    const rTopRightY = lerp(12.0, 5.0, clampedT);
+    const rBotRightX = lerp(18.5, 17.0, clampedT);
+    const rBotRightY = lerp(12.0, 19.0, clampedT);
+    const rBotLeftX = lerp(12.85, 13.5, clampedT);
+    const rBotLeftY = lerp(15.6, 19.0, clampedT);
+
+    // Viscous inner meniscus & spring velocity curvature
+    const innerBridge = 1.35 * liquidPhase;
+    const velBow = Math.max(-0.55, Math.min(0.55, vel * 0.055));
+    const outerBow = 0.4 * liquidPhase;
+
+    const buildQuadPath = (tlx, tly, trx, tryY, brx, bry, blx, bly, topCurve, rightCurve, botCurve, leftCurve) => {
+      const topCx = (tlx + trx) * 0.5;
+      const topCy = (tly + tryY) * 0.5 + topCurve;
+      const rightCx = (trx + brx) * 0.5 + rightCurve;
+      const rightCy = (tryY + bry) * 0.5;
+      const botCx = (brx + blx) * 0.5;
+      const botCy = (bry + bly) * 0.5 + botCurve;
+      const leftCx = (blx + tlx) * 0.5 + leftCurve;
+      const leftCy = (bly + tly) * 0.5;
+      return `M ${fmt(tlx)} ${fmt(tly)} Q ${fmt(topCx)} ${fmt(topCy)} ${fmt(trx)} ${fmt(tryY)} Q ${fmt(rightCx)} ${fmt(rightCy)} ${fmt(brx)} ${fmt(bry)} Q ${fmt(botCx)} ${fmt(botCy)} ${fmt(blx)} ${fmt(bly)} Q ${fmt(leftCx)} ${fmt(leftCy)} ${fmt(tlx)} ${fmt(tly)} Z`;
+    };
+
+    left.setAttribute('d', buildQuadPath(
+      lTopLeftX, lTopLeftY,
+      lTopRightX, lTopRightY,
+      lBotRightX, lBotRightY,
+      lBotLeftX, lBotLeftY,
+      -outerBow * 0.7,
+      innerBridge + velBow * 0.4,
+      outerBow * 0.7,
+      -outerBow - velBow * 0.45
+    ));
+
+    right.setAttribute('d', buildQuadPath(
+      rTopLeftX, rTopLeftY,
+      rTopRightX, rTopRightY,
+      rBotRightX, rBotRightY,
+      rBotLeftX, rBotLeftY,
+      -outerBow * 0.7,
+      outerBow + velBow * 0.45,
+      outerBow * 0.7,
+      -innerBridge - velBow * 0.4
+    ));
+
+    if (liquidPhase >= 0.03) {
+      if (blur) blur.setAttribute('stdDeviation', (liquidPhase * 1.35).toFixed(2));
+      group.setAttribute('filter', 'url(#playPauseLiquidFilter)');
+    } else {
+      group.removeAttribute('filter');
+      if (blur) blur.setAttribute('stdDeviation', '0');
+    }
+
+    const scaleX = 1 + 0.13 * liquidPhase;
+    const scaleY = 1 - 0.10 * liquidPhase;
+    const rotDeg = (dir >= 0 ? 1 : -1) * 6.5 * liquidPhase;
+    group.setAttribute(
+      'transform',
+      `translate(12 12) rotate(${rotDeg.toFixed(2)}) scale(${scaleX.toFixed(3)} ${scaleY.toFixed(3)}) translate(-12 -12)`
+    );
+  }
+
+  animatePlayPauseMorph(targetState, immediate = false) {
+    const target = targetState ? 1 : 0;
+    this._ppMorphTarget = target;
+
+    if (!this.playPauseMorphLeft || !this.playPauseMorphRight) return;
+
+    if (immediate) {
+      if (this._ppMorphRaf) {
+        cancelAnimationFrame(this._ppMorphRaf);
+        this._ppMorphRaf = null;
+      }
+      this._ppMorphPos = target;
+      this._ppMorphVel = 0;
+      this.renderPlayPauseMorph(target, 0, 1);
+      return;
+    }
+
+    if (Math.abs(target - this._ppMorphPos) < 0.002 && Math.abs(this._ppMorphVel) < 0.02) {
+      this.renderPlayPauseMorph(target, 0, this._ppMorphDir);
+      return;
+    }
+
+    this._ppMorphDir = target >= this._ppMorphPos ? 1 : -1;
+    if (Math.abs(this._ppMorphVel) < 0.3) {
+      this._ppMorphVel += this._ppMorphDir * 1.4;
+    }
+
+    if (this._ppMorphRaf) return;
+    this._ppMorphLastTs = performance.now();
+
+    const step = (now) => {
+      const dt = Math.min(0.033, Math.max(0.001, (now - this._ppMorphLastTs) / 1000));
+      this._ppMorphLastTs = now;
+
+      const stiffness = 340;
+      const damping = 22;
+      const accel = (this._ppMorphTarget - this._ppMorphPos) * stiffness - this._ppMorphVel * damping;
+      this._ppMorphVel += accel * dt;
+      this._ppMorphPos += this._ppMorphVel * dt;
+
+      if (Math.abs(this._ppMorphTarget - this._ppMorphPos) < 0.002 && Math.abs(this._ppMorphVel) < 0.02) {
+        this._ppMorphPos = this._ppMorphTarget;
+        this._ppMorphVel = 0;
+        this._ppMorphRaf = null;
+        this.renderPlayPauseMorph(this._ppMorphPos, 0, this._ppMorphDir);
+        return;
+      }
+
+      this.renderPlayPauseMorph(this._ppMorphPos, this._ppMorphVel, this._ppMorphDir);
+      this._ppMorphRaf = requestAnimationFrame(step);
+    };
+
+    this._ppMorphRaf = requestAnimationFrame(step);
+  }
+
   updatePlayState() {
     if (this.playPauseBtn) {
       this.playPauseBtn.classList.toggle('active', Boolean(this.isPlaying));
     }
-    if (this.isPlaying) {
-      this.playIcon.style.display = 'none';
-      this.pauseIcon.style.display = 'block';
-    } else {
-      this.playIcon.style.display = 'block';
-      this.pauseIcon.style.display = 'none';
+    if (this.playIcon && this.pauseIcon) {
+      if (this.isPlaying) {
+        this.playIcon.style.display = 'none';
+        this.pauseIcon.style.display = 'block';
+      } else {
+        this.playIcon.style.display = 'block';
+        this.pauseIcon.style.display = 'none';
+      }
     }
+    const immediateMorph = !this._ppMorphInitialized;
+    this._ppMorphInitialized = true;
+    this.animatePlayPauseMorph(Boolean(this.isPlaying), immediateMorph);
     this.syncMiniplayerState();
   }
 
