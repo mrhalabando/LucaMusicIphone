@@ -283,6 +283,23 @@ class App {
     this.syncLastAt = null;
     this.syncGistId = '';
 
+    // YouTube Sign-In Modal (5G / Flagged IP Permanent Access)
+    this.ytAuthBtn = document.getElementById('ytAuthBtn');
+    this.ytAuthBtnLabel = document.getElementById('ytAuthBtnLabel');
+    this.ytAuthDot = document.getElementById('ytAuthDot');
+    this.ytAuthModalBackdrop = document.getElementById('ytAuthModalBackdrop');
+    this.ytAuthModalCloseBtn = document.getElementById('ytAuthModalCloseBtn');
+    this.ytAuthStatusPill = document.getElementById('ytAuthStatusPill');
+    this.ytAuthModalDesc = document.getElementById('ytAuthModalDesc');
+    this.ytAuthErrorMsg = document.getElementById('ytAuthErrorMsg');
+    this.ytAuthPrimaryBtn = document.getElementById('ytAuthPrimaryBtn');
+    this.ytAuthLaterBtn = document.getElementById('ytAuthLaterBtn');
+    this.ytAuthModalFooter = document.getElementById('ytAuthModalFooter');
+    this.ytAuthSignOutBtn = document.getElementById('ytAuthSignOutBtn');
+    this.ytSignedIn = false;
+    this.ytAuthBusy = false;
+    this.pendingAuthTrack = null;
+
     // History View
     this.historySongsStats = document.getElementById('historySongsStats');
     this.historySongsList = document.getElementById('historySongsList');
@@ -466,9 +483,28 @@ class App {
       if (e.key === 'Enter') this.handleSyncSave();
     });
 
+    // YouTube account sign-in controls (permanent 5G playback)
+    this.ytAuthBtn?.addEventListener('click', () => {
+      if (!this.ytSignedIn) {
+        this.startYouTubeSignIn();
+      } else {
+        this.openYouTubeAuthModal();
+      }
+    });
+    this.ytAuthPrimaryBtn?.addEventListener('click', () => this.startYouTubeSignIn());
+    this.ytAuthSignOutBtn?.addEventListener('click', () => this.handleYouTubeSignOut());
+    this.ytAuthLaterBtn?.addEventListener('click', () => this.closeYouTubeAuthModal());
+    this.ytAuthModalCloseBtn?.addEventListener('click', () => this.closeYouTubeAuthModal());
+    this.ytAuthModalBackdrop?.addEventListener('click', (e) => {
+      if (e.target === this.ytAuthModalBackdrop) this.closeYouTubeAuthModal();
+    });
+
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden && this.syncConfigured && !this.syncBusy) {
         this.runCloudSync({ silent: true });
+      }
+      if (!document.hidden) {
+        this.refreshYouTubeAuthStatus();
       }
     });
     window.addEventListener('pageshow', () => {
@@ -533,6 +569,7 @@ class App {
   async loadInitialData() {
     await this.updateLikedCount();
     await this.loadLikedSongs();
+    await this.refreshYouTubeAuthStatus();
     await this.initCloudSync();
   }
 
@@ -718,6 +755,147 @@ class App {
       this.showToast('Cloud sync disconnected');
     } catch (e) {
       this.showToast('Failed to disconnect cloud sync');
+    }
+  }
+
+  updateYouTubeAuthUI(customDesc = null) {
+    if (this.ytAuthBtn) {
+      this.ytAuthBtn.classList.toggle('connected', this.ytSignedIn);
+    }
+    if (this.ytAuthStatusPill) {
+      this.ytAuthStatusPill.textContent = this.ytSignedIn ? 'Connected' : 'Not signed in';
+      this.ytAuthStatusPill.classList.toggle('connected', this.ytSignedIn);
+    }
+    if (this.ytAuthModalDesc) {
+      this.ytAuthModalDesc.textContent = customDesc || (this.ytSignedIn
+        ? 'Your YouTube account is connected. Songs play automatically on both 5G and Wi-Fi.'
+        : 'Sign in once with your YouTube or Google account to keep playback working permanently on 5G and Wi-Fi.');
+    }
+    if (this.ytAuthPrimaryBtn) {
+      this.ytAuthPrimaryBtn.textContent = this.ytSignedIn ? 'Reconnect' : 'Sign in to YouTube';
+      this.ytAuthPrimaryBtn.disabled = this.ytAuthBusy;
+    }
+    if (this.ytAuthModalFooter) {
+      this.ytAuthModalFooter.style.display = this.ytSignedIn ? 'flex' : 'none';
+    }
+    if (this.ytAuthSignOutBtn) {
+      this.ytAuthSignOutBtn.disabled = this.ytAuthBusy;
+    }
+  }
+
+  async refreshYouTubeAuthStatus() {
+    try {
+      const authApi = window.LucaMobileAuth;
+      if (authApi && typeof authApi.getStatus === 'function') {
+        const res = await authApi.getStatus(true);
+        this.ytSignedIn = Boolean(res?.signedIn);
+      } else {
+        const resp = await fetch('/api/youtube/status?fresh=1');
+        if (resp.ok) {
+          const data = await resp.json();
+          this.ytSignedIn = Boolean(data?.signedIn);
+        }
+      }
+      this.updateYouTubeAuthUI();
+    } catch (_) {}
+  }
+
+  openYouTubeAuthModal(customDesc = null) {
+    if (!this.ytAuthModalBackdrop) return;
+    if (this.ytAuthErrorMsg) {
+      this.ytAuthErrorMsg.style.display = 'none';
+      this.ytAuthErrorMsg.textContent = '';
+    }
+    this.updateYouTubeAuthUI(customDesc);
+    this.ytAuthModalBackdrop.classList.remove('hidden');
+    this.refreshYouTubeAuthStatus();
+  }
+
+  closeYouTubeAuthModal() {
+    if (!this.ytAuthModalBackdrop) return;
+    this.ytAuthModalBackdrop.classList.add('hidden');
+  }
+
+  promptYouTubeSignIn(failedTrack = null) {
+    this.pendingAuthTrack = failedTrack || this.player?.currentTrack || null;
+    this.openYouTubeAuthModal(
+      this.ytSignedIn
+        ? 'Your YouTube session expired on 5G. Tap Reconnect once to keep playback working permanently.'
+        : '5G requires a one-time YouTube sign-in to verify your device. Sign in once and playback stays unlocked permanently.'
+    );
+  }
+
+  async startYouTubeSignIn() {
+    if (this.ytAuthBusy) return;
+    if (!window.Capacitor?.isNativePlatform?.()) {
+      this.showToast('YouTube sign-in is only needed in the iPhone app');
+      return;
+    }
+    this.ytAuthBusy = true;
+    if (this.ytAuthErrorMsg) {
+      this.ytAuthErrorMsg.style.display = 'none';
+      this.ytAuthErrorMsg.textContent = '';
+    }
+    this.updateYouTubeAuthUI();
+    try {
+      const authApi = window.LucaMobileAuth;
+      const res = authApi && typeof authApi.signIn === 'function'
+        ? await authApi.signIn()
+        : await fetch('/api/youtube/signin', { method: 'POST' }).then(r => r.json());
+      this.ytSignedIn = Boolean(res?.signedIn);
+      this.updateYouTubeAuthUI();
+
+      if (this.ytSignedIn) {
+        this.closeYouTubeAuthModal();
+        this.showToast('YouTube signed in for 5G');
+        const replay = this.pendingAuthTrack;
+        this.pendingAuthTrack = null;
+        if (replay && this.player) {
+          this.player.playTrack(replay, this.player.queue, { forceFresh: true });
+        }
+      } else if (!res?.cancelled) {
+        const msg = 'Finish signing in to YouTube inside the popup, then tap Done.';
+        if (this.ytAuthErrorMsg) {
+          this.ytAuthErrorMsg.textContent = msg;
+          this.ytAuthErrorMsg.style.display = 'block';
+        } else {
+          this.showToast(msg);
+        }
+      }
+    } catch (e) {
+      const msg = 'Could not open YouTube sign-in. Try again.';
+      if (this.ytAuthErrorMsg) {
+        this.ytAuthErrorMsg.textContent = msg;
+        this.ytAuthErrorMsg.style.display = 'block';
+      } else {
+        this.showToast(msg);
+      }
+    } finally {
+      this.ytAuthBusy = false;
+      this.updateYouTubeAuthUI();
+    }
+  }
+
+  async handleYouTubeSignOut() {
+    if (this.ytAuthBusy) return;
+    this.ytAuthBusy = true;
+    this.updateYouTubeAuthUI();
+    try {
+      const authApi = window.LucaMobileAuth;
+      if (authApi && typeof authApi.signOut === 'function') {
+        await authApi.signOut();
+      } else {
+        await fetch('/api/youtube/signout', { method: 'POST' });
+      }
+      this.ytSignedIn = false;
+      this.pendingAuthTrack = null;
+      this.closeYouTubeAuthModal();
+      this.showToast('Signed out of YouTube');
+    } catch (_) {
+      this.showToast('Could not sign out');
+    } finally {
+      this.ytAuthBusy = false;
+      this.updateYouTubeAuthUI();
     }
   }
 

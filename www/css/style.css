@@ -2308,8 +2308,8 @@ button svg {
   }
 
   .collection-actions {
-    flex-wrap: nowrap;
-    gap: 6px;
+    flex-wrap: wrap;
+    gap: 7px;
   }
 
   .glass-pill-btn {
@@ -2703,7 +2703,8 @@ button svg {
 /* ==========================================================================
    Private GitHub Gist Cloud Sync Button & Liquid Glass Modal
    ========================================================================== */
-.sync-pill-btn {
+.sync-pill-btn,
+.yt-auth-pill-btn {
   position: relative;
 }
 
@@ -2716,7 +2717,8 @@ button svg {
   transition: background 0.25s ease, box-shadow 0.25s ease;
 }
 
-.sync-pill-btn.connected .sync-status-dot {
+.sync-pill-btn.connected .sync-status-dot,
+.yt-auth-pill-btn.connected .sync-status-dot {
   background: #6ee7b7;
   box-shadow: 0 0 8px rgba(110, 231, 183, 0.85);
 }

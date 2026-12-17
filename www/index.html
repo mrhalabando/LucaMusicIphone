@@ -141,6 +141,14 @@
                   <span id="cloudSyncBtnLabel">Sync</span>
                   <span id="cloudSyncDot" class="sync-status-dot"></span>
                 </button>
+                <button id="ytAuthBtn" class="glass-pill-btn secondary yt-auth-pill-btn" type="button">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="2.8" y="5.5" width="18.4" height="13" rx="3.5"/>
+                    <path d="M10.3 9.3 15.2 12l-4.9 2.7V9.3Z" fill="currentColor" stroke="none"/>
+                  </svg>
+                  <span id="ytAuthBtnLabel">YouTube</span>
+                  <span id="ytAuthDot" class="sync-status-dot"></span>
+                </button>
                 <input type="file" id="importLibraryInput" accept=".json,application/json" style="display:none;">
               </div>
             </div>
@@ -489,6 +497,38 @@
         <div class="sync-modal-footer">
           <button id="importLibraryBtn" class="sync-text-btn" type="button">Import JSON file</button>
           <button id="syncDisconnectBtn" class="sync-text-btn" type="button" style="display:none;">Disconnect</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Frosted Glass YouTube Account Sign-In Modal (For Permanent 5G Playback) -->
+    <div id="ytAuthModalBackdrop" class="sync-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="ytAuthModalTitle">
+      <div class="sync-modal">
+        <div class="sync-modal-header">
+          <div class="sync-modal-title-row">
+            <h3 id="ytAuthModalTitle">YouTube Account</h3>
+            <span id="ytAuthStatusPill" class="sync-status-pill">Not signed in</span>
+          </div>
+          <button id="ytAuthModalCloseBtn" class="sync-modal-close" type="button" aria-label="Close">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <path d="m7.5 7.5 9 9M16.5 7.5l-9 9"/>
+            </svg>
+          </button>
+        </div>
+
+        <p id="ytAuthModalDesc" class="sync-modal-desc">
+          Sign in once with your YouTube or Google account to keep playback working permanently on 5G and Wi-Fi.
+        </p>
+
+        <div id="ytAuthErrorMsg" class="sync-error-msg" style="display:none;"></div>
+
+        <div class="sync-modal-actions">
+          <button id="ytAuthPrimaryBtn" class="glass-pill-btn primary sync-action-btn" type="button">Sign in to YouTube</button>
+          <button id="ytAuthLaterBtn" class="glass-pill-btn secondary sync-action-btn" type="button">Not Now</button>
+        </div>
+
+        <div id="ytAuthModalFooter" class="sync-modal-footer" style="display:none;">
+          <button id="ytAuthSignOutBtn" class="sync-text-btn" type="button">Sign Out</button>
         </div>
       </div>
     </div>

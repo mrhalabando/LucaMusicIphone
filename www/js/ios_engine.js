@@ -551,18 +551,96 @@
 
   // =========================================================================
   // Direct YouTube CDN Audio (.m4a) & Music Video (.mp4) Extraction
-  // Uses VISIONOS + fresh visitorData (returns HTTP 200/206 on full & Range: 0-
-  // requests without PO-token 403s), with IOS & ANDROID fallbacks.
+  // Uses yt-dlp VISIONOS fast-path on clean IPs and automatic Signed-In
+  // WKWebView resolver on 5G / flagged carrier IPs.
   // =========================================================================
   let cachedVisitorData = '';
   let visitorDataExpiresAt = 0;
   let lastHiddenAt = 0;
+  let directVisionBlockedUntil = 0;
+  let cachedYtSignedIn = false;
+  let ytAuthCheckedAt = 0;
+
+  function callLucaAudio(method, payload = {}) {
+    const cap = window.Capacitor;
+    if (!cap?.isNativePlatform?.()) return null;
+    const plugin = cap?.Plugins?.LucaAudio;
+    if (plugin && typeof plugin[method] === 'function') {
+      return Promise.resolve(plugin[method](payload));
+    }
+    if (typeof cap.nativePromise === 'function') {
+      return Promise.resolve(cap.nativePromise('LucaAudio', method, payload));
+    }
+    return null;
+  }
+
+  function isDirectVisionBlocked() {
+    return directVisionBlockedUntil > Date.now();
+  }
+
+  async function getYouTubeAuthStatus(force = false) {
+    const now = Date.now();
+    if (!force && ytAuthCheckedAt > 0 && (now - ytAuthCheckedAt) < 15000) {
+      return { signedIn: cachedYtSignedIn };
+    }
+    const p = callLucaAudio('getYouTubeAuthStatus', {});
+    if (!p) {
+      cachedYtSignedIn = false;
+      ytAuthCheckedAt = now;
+      return { signedIn: false };
+    }
+    try {
+      const res = await p;
+      cachedYtSignedIn = Boolean(res?.signedIn);
+      ytAuthCheckedAt = Date.now();
+      return { signedIn: cachedYtSignedIn };
+    } catch (_) {
+      return { signedIn: cachedYtSignedIn };
+    }
+  }
+
+  async function signInYouTube() {
+    const p = callLucaAudio('signInYouTube', {});
+    if (!p) {
+      return { signedIn: false, cancelled: true, unsupported: true };
+    }
+    const res = await p;
+    cachedYtSignedIn = Boolean(res?.signedIn);
+    ytAuthCheckedAt = Date.now();
+    if (cachedYtSignedIn) {
+      STREAM_CACHE.clear();
+      VIDEO_CACHE.clear();
+    }
+    return { signedIn: cachedYtSignedIn, cancelled: Boolean(res?.cancelled) };
+  }
+
+  async function signOutYouTube() {
+    const p = callLucaAudio('signOutYouTube', {});
+    if (p) {
+      await p.catch(() => {});
+    }
+    cachedYtSignedIn = false;
+    ytAuthCheckedAt = Date.now();
+    directVisionBlockedUntil = 0;
+    STREAM_CACHE.clear();
+    VIDEO_CACHE.clear();
+    return { signedIn: false };
+  }
+
+  window.LucaMobileAuth = {
+    getStatus: getYouTubeAuthStatus,
+    signIn: signInYouTube,
+    signOut: signOutYouTube,
+    isDirectVisionBlocked,
+    isSignedIn: () => cachedYtSignedIn
+  };
 
   function invalidateEphemeralCaches() {
     STREAM_CACHE.clear();
     VIDEO_CACHE.clear();
     cachedVisitorData = '';
     visitorDataExpiresAt = 0;
+    directVisionBlockedUntil = 0;
   }
 
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
@@ -578,6 +656,24 @@
     });
   }
 
+  function extractSwVisitorData(rawText) {
+    try {
+      const cleaned = String(rawText || '').replace(/^\)\]\}'\s*/, '');
+      const parsed = JSON.parse(cleaned);
+      const stack = [parsed];
+      while (stack.length > 0) {
+        const cur = stack.pop();
+        if (typeof cur === 'string') {
+          if (cur.startsWith('Cg') && cur.length > 20) return cur;
+        } else if (Array.isArray(cur)) {
+          for (let i = cur.length - 1; i >= 0; i--) stack.push(cur[i]);
+        }
+      }
+    } catch (_) {}
+    const m = String(rawText || '').match(/"(Cg[A-Za-z0-9_%-]{20,})"/);
+    return m ? decodeURIComponent(m[1]) : '';
+  }
+
   async function getVisitorData(forceRefresh = false) {
     const now = Date.now();
     if (!forceRefresh && cachedVisitorData && visitorDataExpiresAt > now) {
@@ -586,12 +682,36 @@
 
     const visionUa = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15';
 
-    // 1. Primary: VISIONOS-native visitor_id endpoint (matches VISIONOS player requests 1:1)
+    // 1. Primary: sw.js_data visitorData (carries real IP region/cookie-free token, matches yt-dlp 2026)
+    try {
+      const resp = await nativeRequest('https://www.youtube.com/sw.js_data', {
+        method: 'GET',
+        headers: {
+          'User-Agent': visionUa,
+          'Origin': 'https://www.youtube.com'
+        },
+        timeoutMs: 6000
+      });
+      if (resp.ok) {
+        const text = await resp.text();
+        const vd = extractSwVisitorData(text);
+        if (vd) {
+          cachedVisitorData = vd;
+          visitorDataExpiresAt = now + VISITOR_TTL_MS;
+          return cachedVisitorData;
+        }
+      }
+    } catch (e) {
+      console.warn('sw.js_data visitorData failed:', e);
+    }
+
+    // 2. Fallback: VISIONOS visitor_id endpoint (UTC, no US gl mismatch)
     try {
       const resp = await nativeRequest('https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          'Origin': 'https://www.youtube.com',
           'User-Agent': visionUa,
           'X-YouTube-Client-Name': '101',
           'X-YouTube-Client-Version': '1.02'
@@ -607,7 +727,8 @@
               osName: 'visionOS',
               osVersion: '26.5.23O471',
               hl: 'en',
-              gl: 'US'
+              timeZone: 'UTC',
+              utcOffsetMinutes: 0
             }
           }
         },
@@ -626,21 +747,23 @@
       console.warn('VISIONOS visitor_id endpoint failed:', e);
     }
 
-    // 2. Fallback: YouTube InnerTube WEB visitor_id endpoint
+    // 3. Fallback: YouTube InnerTube WEB visitor_id endpoint
     try {
       const resp = await nativeRequest('https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          'Origin': 'https://www.youtube.com',
           'User-Agent': visionUa
         },
         data: {
           context: {
             client: {
               clientName: 'WEB',
-              clientVersion: '2.20250212.01.00',
+              clientVersion: '2.20260708.00.00',
               hl: 'en',
-              gl: 'US'
+              timeZone: 'UTC',
+              utcOffsetMinutes: 0
             }
           }
         },
@@ -659,7 +782,7 @@
       console.warn('visitor_id endpoint failed:', e);
     }
 
-    // 2. Fallback: extract visitorData from YTMusic WEB_REMIX browse responseContext (also pure valid JSON)
+    // 4. Fallback: extract visitorData from YTMusic WEB_REMIX browse responseContext
     try {
       const resp = await nativeRequest('https://music.youtube.com/youtubei/v1/browse?prettyPrint=false', {
         method: 'POST',
@@ -692,11 +815,11 @@
 
   function buildPlayerClients(visitorData) {
     const visionUa = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15';
-    const vrUa = 'com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip';
-    const list = [
+    return [
       {
         name: 'VISIONOS',
         headers: {
+          'Origin': 'https://www.youtube.com',
           'User-Agent': visionUa,
           'X-YouTube-Client-Name': '101',
           'X-YouTube-Client-Version': '1.02',
@@ -710,55 +833,12 @@
           userAgent: visionUa,
           osName: 'visionOS',
           osVersion: '26.5.23O471',
-          ...(visitorData ? { visitorData } : {}),
           hl: 'en',
-          gl: 'US'
-        }
-      },
-      {
-        name: 'ANDROID_VR',
-        headers: {
-          'User-Agent': vrUa,
-          'X-YouTube-Client-Name': '28',
-          'X-YouTube-Client-Version': '1.65.10',
-          ...(visitorData ? { 'X-Goog-Visitor-Id': visitorData } : {})
-        },
-        client: {
-          clientName: 'ANDROID_VR',
-          clientVersion: '1.65.10',
-          deviceMake: 'Oculus',
-          deviceModel: 'Quest 3',
-          osName: 'Android',
-          osVersion: '12L',
-          androidSdkVersion: 32,
-          ...(visitorData ? { visitorData } : {}),
-          hl: 'en',
-          gl: 'US'
-        }
-      },
-      {
-        name: 'IOS',
-        headers: {
-          'User-Agent': 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
-          'X-YouTube-Client-Name': '5',
-          'X-YouTube-Client-Version': '20.10.4',
-          ...(visitorData ? { 'X-Goog-Visitor-Id': visitorData } : {})
-        },
-        client: {
-          clientName: 'IOS',
-          clientVersion: '20.10.4',
-          deviceMake: 'Apple',
-          deviceModel: 'iPhone16,2',
-          osName: 'iPhone',
-          osVersion: '18.3.2.22D82',
-          ...(visitorData ? { visitorData } : {}),
-          hl: 'en',
-          gl: 'US'
+          timeZone: 'UTC',
+          utcOffsetMinutes: 0
         }
       }
     ];
-
-    return list;
   }
 
   async function probeStreamUrlReachable(url, userAgent = '') {
@@ -793,6 +873,11 @@
           data: {
             context: { client: profile.client },
             videoId,
+            playbackContext: {
+              contentPlaybackContext: {
+                html5Preference: 'HTML5_PREF_WANTS'
+              }
+            },
             contentCheckOk: true,
             racyCheckOk: true
           },
@@ -812,13 +897,6 @@
             reasons.push(`${profile.name}:no-fmt`);
             continue;
           }
-          if (profile.name === 'IOS' && !sd.hlsManifestUrl && picked.url) {
-            const ok = await probeStreamUrlReachable(picked.url, profile.headers['User-Agent'] || '');
-            if (!ok) {
-              reasons.push('IOS:probe403');
-              continue;
-            }
-          }
           return { data, userAgent: profile.headers['User-Agent'] || '' };
         } else {
           reasons.push(`${profile.name}:${playStatus || 'NO_SD'}`);
@@ -830,7 +908,37 @@
     if (retryFreshVisitor && !forceFreshVisitor && (sawAuthError || vd)) {
       return fetchPlayerPayload(videoId, { retryFreshVisitor: false, forceFreshVisitor: true });
     }
-    return { data: null, reason: reasons.join(', ') };
+    return { data: null, reason: reasons.join(', '), loginRequired: sawAuthError };
+  }
+
+  async function resolveViaSignedInWebView(videoId, wantVideo = false, fallbackTitle = '', fallbackArtist = '') {
+    const p = callLucaAudio('resolveYouTubeStream', {
+      videoId: String(videoId || ''),
+      wantVideo: Boolean(wantVideo)
+    });
+    if (!p) {
+      throw new Error('YT_LOGIN_REQUIRED');
+    }
+    const res = await p;
+    if (!res || !res.stream_url) {
+      throw new Error('Signed-in stream unavailable');
+    }
+    const now = Date.now();
+    const dur = Math.max(0, Math.round((Number(res.duration) || 0) * 100) / 100);
+    return {
+      id: videoId,
+      stream_url: res.stream_url,
+      hls_url: res.hls_url || '',
+      user_agent: res.user_agent || '',
+      use_cookies: Boolean(res.use_cookies),
+      contentLength: Number(res.contentLength) || 0,
+      title: res.title || fallbackTitle || 'Unknown Title',
+      artist: res.artist || fallbackArtist || 'Unknown Artist',
+      duration: dur,
+      duration_formatted: formatDuration(Math.round(dur)),
+      thumbnail: cleanThumbnail(null, videoId),
+      expires_at: now + CACHE_TTL_MS
+    };
   }
 
   function pickBestAudioFormat(playerData) {
@@ -890,6 +998,25 @@
       if (cached.expires_at > now + 180000) return cached;
     }
 
+    // Fast path when current IP is known bot-blocked and user is signed in to YouTube
+    if (isDirectVisionBlocked() && videoId && window.Capacitor?.isNativePlatform?.()) {
+      const auth = await getYouTubeAuthStatus();
+      if (auth?.signedIn) {
+        try {
+          const signedRes = await resolveViaSignedInWebView(videoId, false, title, artist);
+          STREAM_CACHE.set(videoId, signedRes);
+          return signedRes;
+        } catch (signedErr) {
+          const msg = String(signedErr?.message || '');
+          if (msg.includes('YT_LOGIN_REQUIRED')) {
+            throw new Error('YT_LOGIN_REQUIRED');
+          }
+          // Fall through once to VISIONOS in case user just returned to clean Wi-Fi
+          directVisionBlockedUntil = 0;
+        }
+      }
+    }
+
     let targetId = videoId;
     let payloadWrap = null;
     if (targetId && targetId.length >= 8 && !targetId.startsWith('http')) {
@@ -897,6 +1024,26 @@
         retryFreshVisitor: !forceFresh,
         forceFreshVisitor: forceFresh
       });
+    }
+
+    if (payloadWrap?.loginRequired) {
+      directVisionBlockedUntil = Date.now() + 8 * 60 * 1000;
+      const auth = await getYouTubeAuthStatus(true);
+      if (auth?.signedIn && targetId) {
+        try {
+          const signedRes = await resolveViaSignedInWebView(targetId, false, title, artist);
+          STREAM_CACHE.set(targetId, signedRes);
+          if (videoId) STREAM_CACHE.set(videoId, signedRes);
+          return signedRes;
+        } catch (signedErr) {
+          const msg = String(signedErr?.message || '');
+          if (msg.includes('YT_LOGIN_REQUIRED')) {
+            throw new Error('YT_LOGIN_REQUIRED');
+          }
+          throw signedErr;
+        }
+      }
+      throw new Error('YT_LOGIN_REQUIRED');
     }
 
     let lastReason = payloadWrap?.reason || '';
@@ -909,6 +1056,16 @@
           retryFreshVisitor: false,
           forceFreshVisitor: forceFresh
         });
+        if (alt?.loginRequired) {
+          directVisionBlockedUntil = Date.now() + 8 * 60 * 1000;
+          const auth = await getYouTubeAuthStatus(true);
+          if (auth?.signedIn && videoId) {
+            const signedRes = await resolveViaSignedInWebView(videoId, false, title, artist);
+            STREAM_CACHE.set(videoId, signedRes);
+            return signedRes;
+          }
+          throw new Error('YT_LOGIN_REQUIRED');
+        }
         if (alt?.data) {
           targetId = hit.id;
           payloadWrap = alt;
@@ -940,6 +1097,7 @@
       stream_url: streamUrl || hlsUrl,
       hls_url: hlsUrl,
       user_agent: resolvedUserAgent,
+      use_cookies: false,
       contentLength: Number(bestFmt?.contentLength) || 0,
       title: vd.title || title || 'Unknown Title',
       artist: vd.author || artist || 'Unknown Artist',
@@ -1044,7 +1202,47 @@
       return miss;
     }
 
+    if (isDirectVisionBlocked() && window.Capacitor?.isNativePlatform?.()) {
+      const auth = await getYouTubeAuthStatus();
+      if (!auth?.signedIn) {
+        return { found: false, expires_at: now + 60000 };
+      }
+      try {
+        const mvSigned = await resolveViaSignedInWebView(mvId, true, title, artist);
+        const mvRes = {
+          found: true,
+          mv_id: mvId,
+          stream_url: mvSigned.stream_url,
+          hls_url: mvSigned.hls_url,
+          expires_at: now + CACHE_TTL_MS
+        };
+        VIDEO_CACHE.set(cacheKey, mvRes);
+        return mvRes;
+      } catch (_) {
+        return { found: false, expires_at: now + 120000 };
+      }
+    }
+
     const payloadWrap = await fetchPlayerPayload(mvId);
+    if (payloadWrap?.loginRequired) {
+      directVisionBlockedUntil = Date.now() + 8 * 60 * 1000;
+      const auth = await getYouTubeAuthStatus();
+      if (auth?.signedIn && window.Capacitor?.isNativePlatform?.()) {
+        try {
+          const mvSigned = await resolveViaSignedInWebView(mvId, true, title, artist);
+          const mvRes = {
+            found: true,
+            mv_id: mvId,
+            stream_url: mvSigned.stream_url,
+            hls_url: mvSigned.hls_url,
+            expires_at: now + CACHE_TTL_MS
+          };
+          VIDEO_CACHE.set(cacheKey, mvRes);
+          return mvRes;
+        } catch (_) {}
+      }
+      return { found: false, expires_at: now + 120000 };
+    }
     const payload = payloadWrap?.data || null;
     const vd = payload?.videoDetails || {};
     const upLow = (vd.author || '').toLowerCase();
@@ -1597,8 +1795,27 @@
         const title = url.searchParams.get('title') || '';
         const artist = url.searchParams.get('artist') || '';
         const forceFresh = url.searchParams.get('fresh') === '1';
-        const info = await resolveStream(vId, title, artist, forceFresh);
-        return jsonResponse(info);
+        try {
+          const info = await resolveStream(vId, title, artist, forceFresh);
+          return jsonResponse(info);
+        } catch (streamErr) {
+          if (String(streamErr?.message || '') === 'YT_LOGIN_REQUIRED') {
+            return jsonResponse({ detail: 'YT_LOGIN_REQUIRED', code: 'YT_LOGIN_REQUIRED' }, 401);
+          }
+          throw streamErr;
+        }
+      }
+
+      if (path === '/api/youtube/status' && method === 'GET') {
+        return jsonResponse(await getYouTubeAuthStatus(url.searchParams.get('fresh') === '1'));
+      }
+
+      if (path === '/api/youtube/signin' && method === 'POST') {
+        return jsonResponse(await signInYouTube());
+      }
+
+      if (path === '/api/youtube/signout' && method === 'POST') {
+        return jsonResponse(await signOutYouTube());
       }
 
       if (path.startsWith('/api/music_video/')) {

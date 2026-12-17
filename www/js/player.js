@@ -193,7 +193,8 @@ class NativeAudioProxy {
     this._lastSyncAt = performance.now();
     this._duration = Number(options.duration) || 0;
     this._src = options.url || '';
-    const res = await this._withTimeout(this._invoke('loadTrack', options), 8000, 'loadTrack');
+    const payload = { ...options, useCookies: Boolean(options?.useCookies) };
+    const res = await this._withTimeout(this._invoke('loadTrack', payload), 8000, 'loadTrack');
     if (res && Number.isFinite(Number(res.duration)) && Number(res.duration) > 0) {
       this._duration = Number(res.duration);
     }
@@ -1458,7 +1459,7 @@ class MusicPlayer {
               done = true;
               reject(new Error('Stream resolution timed out'));
             }
-          }, 15000);
+          }, 20000);
           fetch(streamUrl).then(
             (r) => {
               if (!done) {
@@ -1526,6 +1527,7 @@ class MusicPlayer {
           url: data.stream_url,
           hlsUrl: data.hls_url || '',
           userAgent: data.user_agent || '',
+          useCookies: Boolean(data.use_cookies),
           bypassCache: Boolean(forceFresh),
           videoId: data.id || videoId,
           contentLength: Number(data.contentLength) || 0,
@@ -1577,12 +1579,13 @@ class MusicPlayer {
 
       // Defer music video lookup slightly so the primary audio file gets full bandwidth first
       if (this.videoBgEnabled) {
+        const mvDelay = window.LucaMobileAuth?.isDirectVisionBlocked?.() ? 1400 : 350;
         this.mvDelayTimer = setTimeout(() => {
           this.mvDelayTimer = null;
           if (currentSession === this.currentPlaySession && this.videoBgEnabled) {
             this.loadMusicVideoForTrack(track, false);
           }
-        }, 350);
+        }, mvDelay);
       }
 
       // Background-prefetch the next queued track into LucaAudioCache so skips/swipes start instantly
@@ -1598,8 +1601,14 @@ class MusicPlayer {
       }
 
       console.error("Stream play failed for track:", track, err);
+      const errMsg = String(err?.message || '');
+      if (errMsg.includes('YT_LOGIN_REQUIRED')) {
+        this.consecutiveFailures = 0;
+        window.app?.promptYouTubeSignIn?.(track);
+        return;
+      }
       this.consecutiveFailures = (this.consecutiveFailures || 0) + 1;
-      const shortReason = String(err?.message || '').replace(/\s+/g, ' ').trim().slice(0, 48);
+      const shortReason = errMsg.replace(/\s+/g, ' ').trim().slice(0, 48);
 
       if (this.consecutiveFailures <= 2) {
         window.app?.showToast(shortReason ? `Unable to play (${shortReason}), trying next...` : "Unable to play track, trying next...");
@@ -1621,6 +1630,7 @@ class MusicPlayer {
 
   async prefetchNextTrack(expectedSession) {
     if (!this.nativeAudio || this.currentIndex + 1 >= this.queue.length) return;
+    if (window.LucaMobileAuth?.isDirectVisionBlocked?.()) return;
     const nextTrack = this.queue[this.currentIndex + 1];
     const nextId = nextTrack?.id || nextTrack?.video_id;
     if (!nextId) return;

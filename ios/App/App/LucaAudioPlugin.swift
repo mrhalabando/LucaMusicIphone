@@ -5,6 +5,7 @@ import CoreMedia
 import AudioToolbox
 import MediaPlayer
 import Accelerate
+import WebKit
 import os.lock
 import Capacitor
 
@@ -228,10 +229,165 @@ private let lucaSoftClipRenderNotify: AURenderCallback = { (
     return noErr
 }
 
+// MARK: - Weak WKScriptMessageHandler & Native YouTube Sign-In Controller
+
+private final class LucaWeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var delegate: WKScriptMessageHandler?
+
+    init(delegate: WKScriptMessageHandler) {
+        self.delegate = delegate
+        super.init()
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        delegate?.userContentController(userContentController, didReceive: message)
+    }
+}
+
+private final class LucaYouTubeSignInController: UIViewController, WKNavigationDelegate, UIAdaptivePresentationControllerDelegate {
+    private let userAgent: String
+    private let completion: (_ signedIn: Bool, _ cancelled: Bool) -> Void
+    private var webView: WKWebView?
+    private var pollTimer: Timer?
+    private var didComplete = false
+    private let loginURLString = "https://accounts.google.com/ServiceLogin?service=youtube&passive=true&continue=https%3A%2F%2Fm.youtube.com%2F&hl=en"
+
+    init(userAgent: String, completion: @escaping (_ signedIn: Bool, _ cancelled: Bool) -> Void) {
+        self.userAgent = userAgent
+        self.completion = completion
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        overrideUserInterfaceStyle = .dark
+        view.backgroundColor = UIColor(red: 13.0 / 255.0, green: 14.0 / 255.0, blue: 18.0 / 255.0, alpha: 1.0)
+        title = "Sign in to YouTube"
+
+        navigationItem.leftBarButtonItem = UIBarButtonItem(
+            title: "Cancel",
+            style: .plain,
+            target: self,
+            action: #selector(cancelTapped)
+        )
+        navigationItem.rightBarButtonItem = UIBarButtonItem(
+            title: "Done",
+            style: .done,
+            target: self,
+            action: #selector(doneTapped)
+        )
+
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = WKWebsiteDataStore.default()
+        config.allowsInlineMediaPlayback = true
+
+        let wv = WKWebView(frame: .zero, configuration: config)
+        wv.customUserAgent = userAgent
+        wv.navigationDelegate = self
+        wv.translatesAutoresizingMaskIntoConstraints = false
+        wv.backgroundColor = view.backgroundColor
+        view.addSubview(wv)
+        NSLayoutConstraint.activate([
+            wv.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            wv.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            wv.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            wv.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+        ])
+        webView = wv
+
+        if let url = URL(string: loginURLString) {
+            wv.load(URLRequest(url: url))
+        }
+
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            self?.checkAuthStatus(autoFinishIfSignedIn: true)
+        }
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        pollTimer?.invalidate()
+        pollTimer = nil
+    }
+
+    deinit {
+        pollTimer?.invalidate()
+        pollTimer = nil
+    }
+
+    @objc private func cancelTapped() {
+        finish(signedIn: false, cancelled: true, dismissModal: true)
+    }
+
+    @objc private func doneTapped() {
+        checkAuthStatus(autoFinishIfSignedIn: false, forceDismiss: true)
+    }
+
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+        checkAuthStatus(autoFinishIfSignedIn: false, forceDismiss: false, cancelledIfNotSignedIn: true)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        checkAuthStatus(autoFinishIfSignedIn: true)
+    }
+
+    private func checkAuthStatus(autoFinishIfSignedIn: Bool, forceDismiss: Bool = false, cancelledIfNotSignedIn: Bool = false) {
+        guard !didComplete else { return }
+        let currentHost = (webView?.url?.host ?? "").lowercased()
+        let onYouTube = currentHost == "m.youtube.com" || currentHost == "www.youtube.com" || currentHost.hasSuffix(".youtube.com")
+
+        WKWebsiteDataStore.default().httpCookieStore.getAllCookies { [weak self] cookies in
+            DispatchQueue.main.async {
+                guard let self = self, !self.didComplete else { return }
+                var names = Set<String>()
+                for cookie in cookies {
+                    let dom = cookie.domain.lowercased()
+                    if dom.contains("youtube.com") {
+                        names.insert(cookie.name)
+                    }
+                }
+                let hasAuth = names.contains("LOGIN_INFO") && (
+                    names.contains("SAPISID") ||
+                    names.contains("__Secure-3PAPISID") ||
+                    names.contains("__Secure-1PAPISID")
+                )
+
+                if hasAuth && (onYouTube || !autoFinishIfSignedIn) {
+                    self.finish(signedIn: true, cancelled: false, dismissModal: true)
+                } else if forceDismiss {
+                    self.finish(signedIn: false, cancelled: false, dismissModal: true)
+                } else if cancelledIfNotSignedIn {
+                    self.finish(signedIn: false, cancelled: true, dismissModal: false)
+                }
+            }
+        }
+    }
+
+    private func finish(signedIn: Bool, cancelled: Bool, dismissModal: Bool) {
+        guard !didComplete else { return }
+        didComplete = true
+        pollTimer?.invalidate()
+        pollTimer = nil
+        let cb = completion
+        if dismissModal {
+            dismiss(animated: true) {
+                cb(signedIn, cancelled)
+            }
+        } else {
+            cb(signedIn, cancelled)
+        }
+    }
+}
+
 // MARK: - Capacitor Native AVAudioEngine + 3-Band EQ + Varispeed + Disk Cache Plugin
 
 @objc(LucaAudioPlugin)
-public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
+public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin, WKScriptMessageHandler {
     public let identifier = "LucaAudioPlugin"
     public let jsName = "LucaAudio"
     public let pluginMethods: [CAPPluginMethod] = [
@@ -248,7 +404,11 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "getState", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "haptic", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "httpRequest", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "hasCachedTrack", returnType: CAPPluginReturnPromise)
+        CAPPluginMethod(name: "hasCachedTrack", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "getYouTubeAuthStatus", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "signInYouTube", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "signOutYouTube", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "resolveYouTubeStream", returnType: CAPPluginReturnPromise)
     ]
 
     // Persistent Single-Graph AVAudioEngine Pipeline (never torn down on track change, speed, or EQ)
@@ -342,9 +502,13 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
     private var eqTreble: Float = 0.0
     private var currentVolume: Float = 0.8
     private let defaultUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+    private let safariMobileUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1"
+    private let ytSignedInDefaultsKey = "lucamusic_yt_signed_in_v1"
     private var hlsFallbackUrl: String = ""
     private var streamUrlString: String = ""
     private var streamUserAgent: String = ""
+    private var streamUseCookies: Bool = false
+    private var cachedYouTubeCookieHeader: String = ""
     private var didTryFallback = false
     private var endedEmitted = false
     private var autoPlayPending = true
@@ -353,6 +517,15 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
     private var visualizerActive = false
     private var lastNowPlayingPushAt: TimeInterval = 0
     private var suppressHardwareVolumeEventUntil: TimeInterval = 0
+
+    // Signed-In Native WKWebView Resolver State
+    private var resolverWebView: WKWebView?
+    private var resolverGeneration: Int = 0
+    private var pendingResolveCall: CAPPluginCall?
+    private var pendingResolveTimeout: DispatchWorkItem?
+    private var pendingResolveVideoId: String = ""
+    private var pendingResolveWantVideo: Bool = false
+    private var pendingResolveCookieHeader: String = ""
 
     // Timers & System Observers
     private var progressTimer: Timer?
@@ -449,6 +622,11 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         progressTimer?.invalidate()
         spectrumTimer?.invalidate()
         volumeObservation?.invalidate()
+        pendingResolveTimeout?.cancel()
+        pendingResolveTimeout = nil
+        resolverWebView?.configuration.userContentController.removeScriptMessageHandler(forName: "lucaResolve")
+        resolverWebView?.removeFromSuperview()
+        resolverWebView = nil
         let nc = NotificationCenter.default
         if let obs = interruptionObserver { nc.removeObserver(obs) }
         if let obs = routeChangeObserver { nc.removeObserver(obs) }
@@ -990,6 +1168,7 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         videoId: String,
         contentLength: Int64,
         userAgent: String,
+        cookieHeader: String = "",
         isActiveTrack: Bool,
         generation: Int,
         completion: @escaping (Result<URL, Error>) -> Void
@@ -1046,6 +1225,7 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
                 expectedLength: contentLength,
                 urlStr: urlStr,
                 userAgent: ua,
+                cookieHeader: cookieHeader,
                 partURL: partURL,
                 isActiveTrack: isActiveTrack,
                 key: key,
@@ -1061,6 +1241,7 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         fallbackPlainDownload(
             urlStr: urlStr,
             userAgent: ua,
+            cookieHeader: cookieHeader,
             expectedLength: contentLength,
             partURL: partURL,
             isActiveTrack: isActiveTrack,
@@ -1081,6 +1262,7 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         expectedLength: Int64,
         urlStr: String,
         userAgent: String,
+        cookieHeader: String = "",
         partURL: URL,
         isActiveTrack: Bool,
         key: String,
@@ -1103,6 +1285,7 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
                 fallbackPlainDownload(
                     urlStr: urlStr,
                     userAgent: userAgent,
+                    cookieHeader: cookieHeader,
                     expectedLength: expectedLength,
                     partURL: partURL,
                     isActiveTrack: isActiveTrack,
@@ -1127,6 +1310,9 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
 
         var req = URLRequest(url: chunkURL)
         req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        if !cookieHeader.isEmpty {
+            req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        }
 
         let task = downloadSession.dataTask(with: req) { [weak self] data, response, error in
             guard let self = self else { return }
@@ -1154,6 +1340,7 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
                         expectedLength: expectedLength,
                         urlStr: urlStr,
                         userAgent: userAgent,
+                        cookieHeader: cookieHeader,
                         partURL: partURL,
                         isActiveTrack: isActiveTrack,
                         key: key,
@@ -1189,6 +1376,7 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
                         expectedLength: expectedLength,
                         urlStr: urlStr,
                         userAgent: userAgent,
+                        cookieHeader: cookieHeader,
                         partURL: partURL,
                         isActiveTrack: isActiveTrack,
                         key: key,
@@ -1204,6 +1392,7 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             self.fallbackPlainDownload(
                 urlStr: urlStr,
                 userAgent: userAgent,
+                cookieHeader: cookieHeader,
                 expectedLength: expectedLength,
                 partURL: partURL,
                 isActiveTrack: isActiveTrack,
@@ -1236,6 +1425,7 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
     private func fallbackPlainDownload(
         urlStr: String,
         userAgent: String,
+        cookieHeader: String = "",
         expectedLength: Int64,
         partURL: URL,
         isActiveTrack: Bool,
@@ -1249,6 +1439,9 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         var req = URLRequest(url: url)
         req.setValue(userAgent.isEmpty ? defaultUserAgent : userAgent, forHTTPHeaderField: "User-Agent")
+        if !cookieHeader.isEmpty {
+            req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        }
 
         let task = downloadSession.downloadTask(with: req) { [weak self] tmpURL, response, error in
             guard let self = self else { return }
@@ -1647,9 +1840,12 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
 
         usingFallbackPlayer = true
         let ua = streamUserAgent.isEmpty ? defaultUserAgent : streamUserAgent
-        let headers: [String: String] = [
+        var headers: [String: String] = [
             "User-Agent": ua
         ]
+        if streamUseCookies && !cachedYouTubeCookieHeader.isEmpty {
+            headers["Cookie"] = cachedYouTubeCookieHeader
+        }
         let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
         let item = AVPlayerItem(asset: asset)
         // Set ONCE at creation (never reassigned in setRate)
@@ -1887,6 +2083,7 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         let hls = call.getString("hlsUrl") ?? ""
         let userAgent = call.getString("userAgent") ?? ""
+        let useCookies = call.getBool("useCookies") ?? false
         let bypassCache = call.getBool("bypassCache") ?? false
         let videoId = call.getString("videoId") ?? ""
         let contentLen = Int64(call.getDouble("contentLength") ?? 0.0)
@@ -1922,6 +2119,7 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             self.hlsFallbackUrl = hls
             self.streamUrlString = urlStr
             self.streamUserAgent = userAgent
+            self.streamUseCookies = useCookies
             self.didTryFallback = false
             self.endedEmitted = false
             self.autoPlayPending = autoPlay
@@ -1957,37 +2155,53 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
                 return
             }
 
-            if self.shouldStreamViaFallback(url: url, contentLength: contentLen) {
-                self.startFallbackPlayer(url, generation: gen)
-                return
-            }
+            let startDownloadOrFallback: () -> Void = { [weak self] in
+                guard let self = self, self.loadGeneration == gen else { return }
+                let cookieHdr = self.streamUseCookies ? self.cachedYouTubeCookieHeader : ""
 
-            self.downloadAudioToCache(
-                urlStr: urlStr,
-                videoId: videoId,
-                contentLength: contentLen,
-                userAgent: userAgent,
-                isActiveTrack: true,
-                generation: gen
-            ) { [weak self] result in
-                DispatchQueue.main.async {
-                    guard let self = self, self.loadGeneration == gen else { return }
-                    switch result {
-                    case .success(let localURL):
-                        self.activeDownloadTask = nil
-                        self.openAndPlayLocalFile(localURL, generation: gen)
-                    case .failure(let err):
-                        self.activeDownloadTask = nil
-                        let nsErr = err as NSError
-                        if nsErr.code == -999 { return } // cancelled intentionally
-                        if !self.didTryFallback, !self.hlsFallbackUrl.isEmpty, let hlsURL = URL(string: self.hlsFallbackUrl) {
-                            self.didTryFallback = true
-                            self.startFallbackPlayer(hlsURL, generation: gen)
-                        } else {
-                            self.notifyListeners("error", data: ["message": err.localizedDescription])
+                if self.shouldStreamViaFallback(url: url, contentLength: contentLen) {
+                    self.startFallbackPlayer(url, generation: gen)
+                    return
+                }
+
+                self.downloadAudioToCache(
+                    urlStr: urlStr,
+                    videoId: videoId,
+                    contentLength: contentLen,
+                    userAgent: userAgent,
+                    cookieHeader: cookieHdr,
+                    isActiveTrack: true,
+                    generation: gen
+                ) { [weak self] result in
+                    DispatchQueue.main.async {
+                        guard let self = self, self.loadGeneration == gen else { return }
+                        switch result {
+                        case .success(let localURL):
+                            self.activeDownloadTask = nil
+                            self.openAndPlayLocalFile(localURL, generation: gen)
+                        case .failure(let err):
+                            self.activeDownloadTask = nil
+                            let nsErr = err as NSError
+                            if nsErr.code == -999 { return } // cancelled intentionally
+                            if !self.didTryFallback, !self.hlsFallbackUrl.isEmpty, let hlsURL = URL(string: self.hlsFallbackUrl) {
+                                self.didTryFallback = true
+                                self.startFallbackPlayer(hlsURL, generation: gen)
+                            } else {
+                                self.notifyListeners("error", data: ["message": err.localizedDescription])
+                            }
                         }
                     }
                 }
+            }
+
+            if useCookies && self.cachedYouTubeCookieHeader.isEmpty {
+                self.fetchYouTubeCookies { _, _ in
+                    DispatchQueue.main.async {
+                        startDownloadOrFallback()
+                    }
+                }
+            } else {
+                startDownloadOrFallback()
             }
         }
     }
@@ -2213,5 +2427,649 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         let key = cacheKey(videoId: videoId, urlStr: "")
         let valid = isCacheValid(at: cachedFileURL(forKey: key))
         call.resolve(["cached": valid])
+    }
+
+    // MARK: - YouTube Cookie Auth & Signed-In 5G WKWebView Resolver
+
+    private func fetchYouTubeCookies(completion: @escaping (_ signedIn: Bool, _ cookieHeader: String) -> Void) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else {
+                completion(false, "")
+                return
+            }
+            WKWebsiteDataStore.default().httpCookieStore.getAllCookies { [weak self] cookies in
+                DispatchQueue.main.async {
+                    guard let self = self else {
+                        completion(false, "")
+                        return
+                    }
+                    var byName: [String: HTTPCookie] = [:]
+                    for cookie in cookies {
+                        let dom = cookie.domain.lowercased()
+                        let cleanDom = dom.hasPrefix(".") ? String(dom.dropFirst()) : dom
+                        guard cleanDom == "youtube.com" || cleanDom.hasSuffix(".youtube.com") else { continue }
+                        if let existing = byName[cookie.name] {
+                            if cookie.domain == ".youtube.com" || existing.domain != ".youtube.com" {
+                                byName[cookie.name] = cookie
+                            }
+                        } else {
+                            byName[cookie.name] = cookie
+                        }
+                    }
+
+                    let hasLogin = byName["LOGIN_INFO"] != nil
+                    let hasSid = byName["SAPISID"] != nil
+                        || byName["__Secure-3PAPISID"] != nil
+                        || byName["__Secure-1PAPISID"] != nil
+                    let signedIn = hasLogin && hasSid
+                    let cookieHeader = byName.values
+                        .sorted { $0.name < $1.name }
+                        .map { "\($0.name)=\($0.value)" }
+                        .joined(separator: "; ")
+
+                    self.cachedYouTubeCookieHeader = cookieHeader
+                    UserDefaults.standard.set(signedIn, forKey: self.ytSignedInDefaultsKey)
+                    completion(signedIn, cookieHeader)
+                }
+            }
+        }
+    }
+
+    @objc func getYouTubeAuthStatus(_ call: CAPPluginCall) {
+        fetchYouTubeCookies { signedIn, _ in
+            call.resolve(["signedIn": signedIn])
+        }
+    }
+
+    @objc func signInYouTube(_ call: CAPPluginCall) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else {
+                call.reject("Plugin deallocated")
+                return
+            }
+            guard let presenter = self.bridge?.viewController else {
+                call.reject("No view controller available")
+                return
+            }
+            let signInVC = LucaYouTubeSignInController(userAgent: self.safariMobileUA) { [weak self] signedIn, cancelled in
+                guard let self = self else {
+                    call.resolve(["signedIn": signedIn, "cancelled": cancelled])
+                    return
+                }
+                self.fetchYouTubeCookies { verifiedSignedIn, _ in
+                    let finalSignedIn = signedIn || verifiedSignedIn
+                    UserDefaults.standard.set(finalSignedIn, forKey: self.ytSignedInDefaultsKey)
+                    call.resolve([
+                        "signedIn": finalSignedIn,
+                        "cancelled": cancelled && !finalSignedIn
+                    ])
+                }
+            }
+            let nav = UINavigationController(rootViewController: signInVC)
+            nav.overrideUserInterfaceStyle = .dark
+            nav.modalPresentationStyle = .pageSheet
+            nav.presentationController?.delegate = signInVC
+            presenter.present(nav, animated: true)
+        }
+    }
+
+    @objc func signOutYouTube(_ call: CAPPluginCall) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else {
+                call.resolve(["signedIn": false])
+                return
+            }
+            self.pendingResolveTimeout?.cancel()
+            self.pendingResolveTimeout = nil
+            if let oldCall = self.pendingResolveCall {
+                self.pendingResolveCall = nil
+                oldCall.reject("Signed out")
+            }
+            self.resolverWebView?.stopLoading()
+            self.resolverWebView?.loadHTMLString("", baseURL: nil)
+            self.resolverWebView?.configuration.userContentController.removeScriptMessageHandler(forName: "lucaResolve")
+            self.resolverWebView?.removeFromSuperview()
+            self.resolverWebView = nil
+
+            let store = WKWebsiteDataStore.default().httpCookieStore
+            store.getAllCookies { [weak self] cookies in
+                let group = DispatchGroup()
+                for cookie in cookies {
+                    let dom = cookie.domain.lowercased()
+                    if dom.contains("youtube") || dom.contains("google.") || dom.contains("googlevideo") {
+                        group.enter()
+                        store.delete(cookie) {
+                            group.leave()
+                        }
+                    }
+                }
+                group.notify(queue: .main) {
+                    guard let self = self else {
+                        call.resolve(["signedIn": false])
+                        return
+                    }
+                    self.cachedYouTubeCookieHeader = ""
+                    UserDefaults.standard.set(false, forKey: self.ytSignedInDefaultsKey)
+                    call.resolve(["signedIn": false])
+                }
+            }
+        }
+    }
+
+    private func ensureResolverWebView() -> WKWebView? {
+        if let existing = resolverWebView {
+            if existing.superview == nil, let hostView = bridge?.viewController?.view {
+                existing.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+                hostView.insertSubview(existing, at: 0)
+            }
+            return existing
+        }
+        guard let hostView = bridge?.viewController?.view else { return nil }
+
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = WKWebsiteDataStore.default()
+        config.allowsInlineMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = []
+
+        let ucc = WKUserContentController()
+        ucc.add(LucaWeakScriptMessageHandler(delegate: self), name: "lucaResolve")
+
+        let resolverScript = #"""
+(function() {
+  if (window.__lucaResolverInstalled) return;
+  window.__lucaResolverInstalled = true;
+
+  try { window.MediaSource = undefined; } catch (_) {}
+  try { window.ManagedMediaSource = undefined; } catch (_) {}
+  try {
+    Object.defineProperty(window, 'MediaSource', { configurable: true, get: function() { return undefined; } });
+  } catch (_) {}
+  try {
+    Object.defineProperty(window, 'ManagedMediaSource', { configurable: true, get: function() { return undefined; } });
+  } catch (_) {}
+
+  function getTargetVid() {
+    try {
+      var u = new URL(location.href);
+      return u.searchParams.get('v') || '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  var targetVid = getTargetVid();
+  if (!targetVid || location.hostname.indexOf('youtube.com') === -1) return;
+
+  var done = false;
+  var latestPr = null;
+  var playNudged = false;
+  var startedAt = Date.now();
+  var timer = null;
+
+  function silenceEl(el) {
+    if (!el) return;
+    try { el.muted = true; } catch (_) {}
+    try { el.defaultMuted = true; } catch (_) {}
+    try { el.volume = 0; } catch (_) {}
+    try { el.playsInline = true; } catch (_) {}
+    try { el.setAttribute('playsinline', ''); el.setAttribute('muted', ''); } catch (_) {}
+  }
+
+  function clearEl(el) {
+    if (!el) return;
+    try { el.pause(); } catch (_) {}
+    try { el.removeAttribute('src'); } catch (_) {}
+    try {
+      while (el.firstChild) el.removeChild(el.firstChild);
+    } catch (_) {}
+    try { el.load(); } catch (_) {}
+  }
+
+  function cleanupAllMedia() {
+    try {
+      var els = document.querySelectorAll('video, audio');
+      for (var i = 0; i < els.length; i++) clearEl(els[i]);
+    } catch (_) {}
+  }
+
+  function finish(payload) {
+    if (done) return;
+    done = true;
+    if (timer) { clearInterval(timer); timer = null; }
+    cleanupAllMedia();
+    try {
+      window.webkit.messageHandlers.lucaResolve.postMessage(payload);
+    } catch (_) {}
+  }
+
+  try {
+    var proto = HTMLMediaElement.prototype;
+    var origPlay = proto.play;
+    proto.play = function() {
+      silenceEl(this);
+      return origPlay ? origPlay.apply(this, arguments) : Promise.resolve();
+    };
+    var desc = Object.getOwnPropertyDescriptor(proto, 'src');
+    if (desc && desc.set) {
+      var origSet = desc.set;
+      Object.defineProperty(proto, 'src', {
+        configurable: true,
+        get: desc.get,
+        set: function(val) {
+          silenceEl(this);
+          origSet.call(this, val);
+          if (typeof val === 'string' && val.indexOf('https://') === 0) {
+            setTimeout(checkNow, 20);
+          }
+        }
+      });
+    }
+  } catch (_) {}
+
+  try {
+    var mo = new MutationObserver(function(muts) {
+      if (done) return;
+      for (var i = 0; i < muts.length; i++) {
+        var nodes = muts[i].addedNodes || [];
+        for (var j = 0; j < nodes.length; j++) {
+          var n = nodes[j];
+          if (!n || n.nodeType !== 1) continue;
+          if (n.tagName === 'VIDEO' || n.tagName === 'AUDIO') {
+            silenceEl(n);
+          } else if (n.querySelectorAll) {
+            var sub = n.querySelectorAll('video, audio');
+            for (var k = 0; k < sub.length; k++) silenceEl(sub[k]);
+          }
+        }
+      }
+    });
+    mo.observe(document.documentElement, { childList: true, subtree: true });
+  } catch (_) {}
+
+  function ingestPlayerResponse(obj) {
+    try {
+      if (!obj || typeof obj !== 'object') return;
+      var st = obj.playabilityStatus && obj.playabilityStatus.status;
+      var vd = obj.videoDetails || {};
+      if (vd.videoId && vd.videoId !== targetVid) return;
+      latestPr = obj;
+      if (st === 'LOGIN_REQUIRED') {
+        finish({ ok: false, videoId: targetVid, reason: 'YT_LOGIN_REQUIRED' });
+      }
+    } catch (_) {}
+  }
+
+  try {
+    var origFetch = window.fetch;
+    if (origFetch) {
+      window.fetch = function() {
+        var p = origFetch.apply(this, arguments);
+        try {
+          var reqUrl = typeof arguments[0] === 'string' ? arguments[0] : (arguments[0] && arguments[0].url) || '';
+          if (reqUrl.indexOf('/youtubei/v1/player') !== -1) {
+            p.then(function(r) {
+              try {
+                r.clone().json().then(ingestPlayerResponse).catch(function() {});
+              } catch (_) {}
+            }).catch(function() {});
+          }
+        } catch (_) {}
+        return p;
+      };
+    }
+  } catch (_) {}
+
+  try {
+    var origSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.send = function() {
+      this.addEventListener('load', function() {
+        try {
+          var u = this.responseURL || '';
+          if (u.indexOf('/youtubei/v1/player') !== -1 && typeof this.responseText === 'string' && this.responseText.charAt(0) === '{') {
+            ingestPlayerResponse(JSON.parse(this.responseText));
+          }
+        } catch (_) {}
+      });
+      return origSend.apply(this, arguments);
+    };
+  } catch (_) {}
+
+  function extractFromPlayerResponse() {
+    var pr = latestPr || window.ytInitialPlayerResponse;
+    if (!pr || typeof pr !== 'object') return null;
+    var vd = pr.videoDetails || {};
+    if (vd.videoId && vd.videoId !== targetVid) return null;
+    var st = pr.playabilityStatus && pr.playabilityStatus.status;
+    if (st === 'LOGIN_REQUIRED') {
+      return { error: 'YT_LOGIN_REQUIRED' };
+    }
+    var sd = pr.streamingData || {};
+    var directAudio = '';
+    var directLen = 0;
+    var af = sd.adaptiveFormats || [];
+    for (var i = 0; i < af.length; i++) {
+      var f = af[i];
+      if (f && f.url && (f.mimeType || '').indexOf('audio/mp4') !== -1) {
+        if (!directAudio || (f.bitrate || 0) > 100000) {
+          directAudio = f.url;
+          directLen = Number(f.contentLength || 0) || 0;
+        }
+      }
+    }
+    var hls = sd.hlsManifestUrl || '';
+    if (!directAudio && !hls) {
+      var fmts = sd.formats || [];
+      for (var j = 0; j < fmts.length; j++) {
+        if (fmts[j] && fmts[j].url) {
+          directAudio = fmts[j].url;
+          break;
+        }
+      }
+    }
+    if (!directAudio && !hls) return null;
+    return {
+      ok: true,
+      videoId: targetVid,
+      streamUrl: hls || directAudio,
+      hlsUrl: hls,
+      contentLength: directLen,
+      duration: Number(vd.lengthSeconds || 0) || 0,
+      title: vd.title || '',
+      artist: vd.author || '',
+      source: 'player_json'
+    };
+  }
+
+  function isAdPlaying() {
+    var p = document.getElementById('movie_player') || document.querySelector('.html5-video-player');
+    if (p && p.classList) {
+      if (p.classList.contains('ad-showing') || p.classList.contains('ad-interrupting')) return true;
+      try {
+        if (typeof p.getVideoData === 'function') {
+          var vdata = p.getVideoData();
+          if (vdata && vdata.video_id && vdata.video_id !== targetVid) return true;
+        }
+      } catch (_) {}
+    }
+    return false;
+  }
+
+  function checkNow() {
+    if (done) return;
+    if (window.ytInitialPlayerResponse && !latestPr) {
+      ingestPlayerResponse(window.ytInitialPlayerResponse);
+    }
+
+    var els = document.querySelectorAll('video');
+    var adActive = isAdPlaying();
+    for (var i = 0; i < els.length; i++) {
+      var v = els[i];
+      silenceEl(v);
+      var src = v.currentSrc || v.src || '';
+      if (!adActive && src && src.indexOf('https://') === 0 && (src.indexOf('googlevideo.com') !== -1 || src.indexOf('/api/manifest/') !== -1)) {
+        var jsonInfo = extractFromPlayerResponse() || {};
+        finish({
+          ok: true,
+          videoId: targetVid,
+          streamUrl: src,
+          hlsUrl: jsonInfo.hlsUrl || (src.indexOf('.m3u8') !== -1 || src.indexOf('/api/manifest/') !== -1 ? src : ''),
+          contentLength: 0,
+          duration: jsonInfo.duration || (Number.isFinite(v.duration) && v.duration > 1 ? v.duration : 0),
+          title: jsonInfo.title || '',
+          artist: jsonInfo.artist || '',
+          source: 'video_src'
+        });
+        return;
+      }
+    }
+
+    var elapsed = Date.now() - startedAt;
+    if (elapsed > 500 && !playNudged && !adActive) {
+      playNudged = true;
+      try {
+        var p = document.getElementById('movie_player') || document.querySelector('.html5-video-player');
+        if (p && typeof p.playVideo === 'function') p.playVideo();
+      } catch (_) {}
+      for (var k = 0; k < els.length; k++) {
+        silenceEl(els[k]);
+        try { if (els[k].paused) els[k].play().catch(function() {}); } catch (_) {}
+      }
+    }
+
+    if (elapsed > 3800) {
+      var prRes = extractFromPlayerResponse();
+      if (prRes && prRes.error) {
+        finish({ ok: false, videoId: targetVid, reason: prRes.error });
+        return;
+      }
+      if (prRes && prRes.ok) {
+        finish(prRes);
+        return;
+      }
+    }
+  }
+
+  timer = setInterval(checkNow, 180);
+  document.addEventListener('DOMContentLoaded', checkNow);
+  window.addEventListener('load', checkNow);
+})();
+"""#
+
+        let userScript = WKUserScript(source: resolverScript, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+        ucc.addUserScript(userScript)
+        config.userContentController = ucc
+
+        let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: config)
+        wv.customUserAgent = safariMobileUA
+        wv.alpha = 0.001
+        wv.isUserInteractionEnabled = false
+        wv.isOpaque = false
+        wv.backgroundColor = .clear
+        wv.scrollView.backgroundColor = .clear
+        hostView.insertSubview(wv, at: 0)
+        resolverWebView = wv
+        return wv
+    }
+
+    private func unloadResolverWebView() {
+        resolverWebView?.stopLoading()
+        resolverWebView?.loadHTMLString("", baseURL: nil)
+        if isPlayingState || autoPlayPending {
+            configureAudioSession()
+        }
+    }
+
+    @objc func resolveYouTubeStream(_ call: CAPPluginCall) {
+        guard let videoId = call.getString("videoId"), !videoId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            call.reject("Missing videoId")
+            return
+        }
+        let cleanId = videoId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let wantVideo = call.getBool("wantVideo") ?? false
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else {
+                call.reject("Plugin deallocated")
+                return
+            }
+
+            self.resolverGeneration += 1
+            let gen = self.resolverGeneration
+
+            self.pendingResolveTimeout?.cancel()
+            self.pendingResolveTimeout = nil
+            if let oldCall = self.pendingResolveCall {
+                self.pendingResolveCall = nil
+                oldCall.reject("Superseded")
+            }
+
+            self.fetchYouTubeCookies { [weak self] signedIn, cookieHeader in
+                DispatchQueue.main.async {
+                    guard let self = self, self.resolverGeneration == gen else { return }
+                    guard signedIn else {
+                        call.reject("YT_LOGIN_REQUIRED")
+                        return
+                    }
+                    guard let wv = self.ensureResolverWebView() else {
+                        call.reject("Resolver view unavailable")
+                        return
+                    }
+
+                    self.pendingResolveCall = call
+                    self.pendingResolveVideoId = cleanId
+                    self.pendingResolveWantVideo = wantVideo
+                    self.pendingResolveCookieHeader = cookieHeader
+
+                    let timeoutWork = DispatchWorkItem { [weak self] in
+                        guard let self = self, self.resolverGeneration == gen, let timedOutCall = self.pendingResolveCall else { return }
+                        self.pendingResolveCall = nil
+                        self.pendingResolveTimeout = nil
+                        self.unloadResolverWebView()
+                        timedOutCall.reject("Signed-in stream timeout")
+                    }
+                    self.pendingResolveTimeout = timeoutWork
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 13.0, execute: timeoutWork)
+
+                    let encoded = cleanId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? cleanId
+                    if let url = URL(string: "https://m.youtube.com/watch?v=\(encoded)&hl=en") {
+                        wv.stopLoading()
+                        wv.load(URLRequest(url: url))
+                    } else {
+                        timeoutWork.cancel()
+                        self.pendingResolveTimeout = nil
+                        self.pendingResolveCall = nil
+                        call.reject("Invalid watch URL")
+                    }
+                }
+            }
+        }
+    }
+
+    private func extractAudioPlaylistFromMasterHls(
+        masterUrl: String,
+        userAgent: String,
+        cookieHeader: String,
+        completion: @escaping (String?) -> Void
+    ) {
+        guard let url = URL(string: masterUrl) else {
+            completion(nil)
+            return
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 4.0
+        req.httpShouldHandleCookies = false
+        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        if !cookieHeader.isEmpty {
+            req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        }
+
+        ephemeralHttpSession.dataTask(with: req) { data, response, _ in
+            guard let http = response as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode),
+                  let data = data,
+                  let manifestText = String(data: data, encoding: .utf8) else {
+                completion(nil)
+                return
+            }
+
+            var audioUris: [String] = []
+            let lines = manifestText.components(separatedBy: .newlines)
+            for line in lines where line.contains("#EXT-X-MEDIA") && line.contains("TYPE=AUDIO") {
+                if let uriRange = line.range(of: "URI=\""),
+                   let endRange = line.range(of: "\"", range: uriRange.upperBound..<line.endIndex) {
+                    let rawUri = String(line[uriRange.upperBound..<endRange.lowerBound])
+                    if !rawUri.isEmpty {
+                        let resolved = URL(string: rawUri, relativeTo: url)?.absoluteString ?? rawUri
+                        audioUris.append(resolved)
+                    }
+                }
+            }
+            completion(audioUris.last)
+        }.resume()
+    }
+
+    public func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == "lucaResolve",
+              let body = message.body as? [String: Any] else {
+            return
+        }
+        let msgVid = body["videoId"] as? String ?? ""
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self,
+                  let call = self.pendingResolveCall,
+                  msgVid == self.pendingResolveVideoId else {
+                return
+            }
+
+            let gen = self.resolverGeneration
+            let wantVideo = self.pendingResolveWantVideo
+            let cookieHeader = self.pendingResolveCookieHeader
+            self.pendingResolveTimeout?.cancel()
+            self.pendingResolveTimeout = nil
+            self.pendingResolveCall = nil
+            self.unloadResolverWebView()
+
+            let ok = body["ok"] as? Bool ?? false
+            if !ok {
+                let reason = body["reason"] as? String ?? "Signed-in playback unavailable"
+                if reason == "YT_LOGIN_REQUIRED" {
+                    UserDefaults.standard.set(false, forKey: self.ytSignedInDefaultsKey)
+                }
+                call.reject(reason)
+                return
+            }
+
+            let rawStreamUrl = body["streamUrl"] as? String ?? ""
+            guard !rawStreamUrl.isEmpty else {
+                call.reject("Empty signed-in stream URL")
+                return
+            }
+
+            let rawHlsUrl = body["hlsUrl"] as? String ?? ""
+            let duration = (body["duration"] as? NSNumber)?.doubleValue ?? 0.0
+            let title = body["title"] as? String ?? ""
+            let artist = body["artist"] as? String ?? ""
+            let source = body["source"] as? String ?? "webview"
+            let contentLength = (body["contentLength"] as? NSNumber)?.doubleValue ?? 0.0
+            let ua = self.safariMobileUA
+
+            let finishResolve: (_ finalUrl: String, _ fallbackHls: String) -> Void = { finalUrl, fallbackHls in
+                call.resolve([
+                    "stream_url": finalUrl,
+                    "hls_url": fallbackHls,
+                    "user_agent": ua,
+                    "use_cookies": true,
+                    "contentLength": contentLength,
+                    "duration": duration,
+                    "title": title,
+                    "artist": artist,
+                    "source": source
+                ])
+            }
+
+            let isHls = rawStreamUrl.lowercased().contains(".m3u8") || rawStreamUrl.lowercased().contains("/api/manifest/")
+            if !wantVideo && isHls {
+                let masterHls = rawHlsUrl.isEmpty ? rawStreamUrl : rawHlsUrl
+                self.extractAudioPlaylistFromMasterHls(
+                    masterUrl: masterHls,
+                    userAgent: ua,
+                    cookieHeader: cookieHeader
+                ) { [weak self] audioOnlyUrl in
+                    DispatchQueue.main.async {
+                        guard self == nil || self?.resolverGeneration == gen else {
+                            finishResolve(rawStreamUrl, masterHls)
+                            return
+                        }
+                        if let audioOnlyUrl = audioOnlyUrl, !audioOnlyUrl.isEmpty {
+                            finishResolve(audioOnlyUrl, masterHls)
+                        } else {
+                            finishResolve(rawStreamUrl, masterHls)
+                        }
+                    }
+                }
+            } else {
+                finishResolve(rawStreamUrl, rawHlsUrl)
+            }
+        }
     }
 }
