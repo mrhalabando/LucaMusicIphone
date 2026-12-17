@@ -7,7 +7,8 @@
   const rawFetch = window.fetch.bind(window);
   const STREAM_CACHE = new Map();
   const VIDEO_CACHE = new Map();
-  const CACHE_TTL_MS = 2.5 * 3600 * 1000;
+  const CACHE_TTL_MS = 25 * 60 * 1000;
+  const VISITOR_TTL_MS = 30 * 60 * 1000;
 
   const STORAGE_KEYS = {
     LIKES: 'lucamusic_ios_likes_v1',
@@ -525,6 +526,27 @@
   // =========================================================================
   let cachedVisitorData = '';
   let visitorDataExpiresAt = 0;
+  let lastHiddenAt = 0;
+
+  function invalidateEphemeralCaches() {
+    STREAM_CACHE.clear();
+    VIDEO_CACHE.clear();
+    cachedVisitorData = '';
+    visitorDataExpiresAt = 0;
+  }
+
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('online', invalidateEphemeralCaches);
+  }
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        lastHiddenAt = Date.now();
+      } else if (lastHiddenAt && (Date.now() - lastHiddenAt) > 180000) {
+        invalidateEphemeralCaches();
+      }
+    });
+  }
 
   async function getVisitorData(forceRefresh = false) {
     const now = Date.now();
@@ -557,7 +579,7 @@
         const vd = data?.responseContext?.visitorData || '';
         if (vd) {
           cachedVisitorData = vd;
-          visitorDataExpiresAt = now + 2 * 3600 * 1000;
+          visitorDataExpiresAt = now + VISITOR_TTL_MS;
           return cachedVisitorData;
         }
       }
@@ -585,7 +607,7 @@
         const vd = data?.responseContext?.visitorData || '';
         if (vd) {
           cachedVisitorData = vd;
-          visitorDataExpiresAt = now + 2 * 3600 * 1000;
+          visitorDataExpiresAt = now + VISITOR_TTL_MS;
           return cachedVisitorData;
         }
       }
@@ -598,6 +620,7 @@
 
   function buildPlayerClients(visitorData) {
     const visionUa = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15';
+    const vrUa = 'com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip';
     const list = [
       {
         name: 'VISIONOS',
@@ -623,14 +646,14 @@
       {
         name: 'ANDROID_VR',
         headers: {
-          'User-Agent': 'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+          'User-Agent': vrUa,
           'X-YouTube-Client-Name': '28',
-          'X-YouTube-Client-Version': '1.60.19',
+          'X-YouTube-Client-Version': '1.65.10',
           ...(visitorData ? { 'X-Goog-Visitor-Id': visitorData } : {})
         },
         client: {
           clientName: 'ANDROID_VR',
-          clientVersion: '1.60.19',
+          clientVersion: '1.65.10',
           deviceMake: 'Oculus',
           deviceModel: 'Quest 3',
           osName: 'Android',
@@ -666,9 +689,26 @@
     return list;
   }
 
-  async function fetchPlayerPayload(videoId, retryFreshVisitor = true) {
-    const vd = await getVisitorData(false);
+  async function probeStreamUrlReachable(url, userAgent = '') {
+    if (!url || !url.includes('googlevideo.com')) return true;
+    try {
+      const sep = url.includes('?') ? '&' : '?';
+      const probeUrl = url.includes('range=') ? url : `${url}${sep}range=0-1023`;
+      const resp = await nativeRequest(probeUrl, {
+        method: 'GET',
+        headers: userAgent ? { 'User-Agent': userAgent } : {},
+        timeoutMs: 5000
+      });
+      return resp.ok;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  async function fetchPlayerPayload(videoId, { retryFreshVisitor = true, forceFreshVisitor = false } = {}) {
+    const vd = await getVisitorData(forceFreshVisitor);
     const profiles = buildPlayerClients(vd);
+    let sawAuthError = false;
     for (const profile of profiles) {
       try {
         const resp = await nativeRequest('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
@@ -688,14 +728,21 @@
         if (!resp.ok) continue;
         const data = await resp.json();
         const sd = data?.streamingData;
-        if (data?.playabilityStatus?.status === 'OK' && sd && (sd.adaptiveFormats?.length || sd.formats?.length || sd.hlsManifestUrl)) {
-          return data;
-        }
-        if (profile.name === 'VISIONOS' && retryFreshVisitor && data?.playabilityStatus?.status === 'LOGIN_REQUIRED') {
-          await getVisitorData(true);
-          return fetchPlayerPayload(videoId, false);
+        const playStatus = data?.playabilityStatus?.status;
+        if (playStatus === 'LOGIN_REQUIRED') sawAuthError = true;
+        if (playStatus === 'OK' && sd && (sd.adaptiveFormats?.length || sd.formats?.length || sd.hlsManifestUrl)) {
+          const picked = pickBestAudioFormat(data);
+          if (!picked) continue;
+          if (profile.name === 'IOS' && !sd.hlsManifestUrl && picked.url) {
+            const ok = await probeStreamUrlReachable(picked.url, profile.headers['User-Agent'] || '');
+            if (!ok) continue;
+          }
+          return { data, userAgent: profile.headers['User-Agent'] || '' };
         }
       } catch (_) {}
+    }
+    if (retryFreshVisitor && !forceFreshVisitor && (sawAuthError || vd)) {
+      return fetchPlayerPayload(videoId, { retryFreshVisitor: false, forceFreshVisitor: true });
     }
     return null;
   }
@@ -715,7 +762,6 @@
     const muxedMp4 = (sd.formats || []).filter(f => f.url && (f.mimeType || '').includes('video/mp4'));
     if (muxedMp4.length > 0) return muxedMp4[0];
 
-    if (adaptive.length > 0) return adaptive[0];
     return null;
   }
 
@@ -750,26 +796,42 @@
 
   async function resolveStream(videoId, title = '', artist = '', forceFresh = false) {
     const now = Date.now();
+    if (forceFresh && videoId) {
+      STREAM_CACHE.delete(videoId);
+    }
     if (!forceFresh && videoId && STREAM_CACHE.has(videoId)) {
       const cached = STREAM_CACHE.get(videoId);
       if (cached.expires_at > now + 180000) return cached;
     }
 
     let targetId = videoId;
-    let payload = null;
+    let payloadWrap = null;
     if (targetId && targetId.length >= 8 && !targetId.startsWith('http')) {
-      payload = await fetchPlayerPayload(targetId);
+      payloadWrap = await fetchPlayerPayload(targetId, {
+        retryFreshVisitor: !forceFresh,
+        forceFreshVisitor: forceFresh
+      });
     }
 
-    if (!payload && (title || artist)) {
+    if (!payloadWrap && (title || artist)) {
       const cleanT = title.replace(/\(.*?\)|\[.*?\]/g, '').trim();
       const hits = await searchTracks(`${cleanT || title} ${artist}`.trim());
-      if (hits.length > 0) {
-        targetId = hits[0].id;
-        payload = await fetchPlayerPayload(targetId);
+      for (const hit of hits.slice(0, 3)) {
+        if (!hit?.id || (forceFresh && hit.id === videoId && hits.length > 1)) continue;
+        const alt = await fetchPlayerPayload(hit.id, {
+          retryFreshVisitor: false,
+          forceFreshVisitor: forceFresh
+        });
+        if (alt) {
+          targetId = hit.id;
+          payloadWrap = alt;
+          break;
+        }
       }
     }
 
+    const payload = payloadWrap?.data || null;
+    const resolvedUserAgent = payloadWrap?.userAgent || '';
     if (!payload) {
       throw new Error('Could not resolve audio stream');
     }
@@ -789,6 +851,7 @@
       id: targetId,
       stream_url: streamUrl || hlsUrl,
       hls_url: hlsUrl,
+      user_agent: resolvedUserAgent,
       contentLength: Number(bestFmt?.contentLength) || 0,
       title: vd.title || title || 'Unknown Title',
       artist: vd.author || artist || 'Unknown Artist',
@@ -893,7 +956,8 @@
       return miss;
     }
 
-    const payload = await fetchPlayerPayload(mvId);
+    const payloadWrap = await fetchPlayerPayload(mvId);
+    const payload = payloadWrap?.data || null;
     const vd = payload?.videoDetails || {};
     const upLow = (vd.author || '').toLowerCase();
     const descLow = (vd.shortDescription || '').toLowerCase();

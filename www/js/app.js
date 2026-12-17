@@ -71,6 +71,142 @@ class SmoothScrollController {
 }
 
 /**
+ * Custom Curved Scrollbar Indicator That Bends Around Rounded Glass Island Corners
+ */
+class CurvedIslandScrollbar {
+  constructor(shellEl, scrollEl, svgEl, pathEl) {
+    this.shellEl = shellEl;
+    this.scrollEl = scrollEl;
+    this.svgEl = svgEl;
+    this.pathEl = pathEl;
+    this.totalLen = 0;
+    this.lastW = 0;
+    this.lastH = 0;
+    this.lastR = 0;
+    this.hideTimer = null;
+    this.rafPending = false;
+    if (!this.shellEl || !this.scrollEl || !this.svgEl || !this.pathEl) return;
+
+    this.rebuildGeometry();
+    this.update();
+
+    const schedule = () => {
+      if (this.rafPending) return;
+      this.rafPending = true;
+      requestAnimationFrame(() => {
+        this.rafPending = false;
+        this.update();
+      });
+    };
+
+    const showTemporarily = () => {
+      schedule();
+      if (this.scrollEl.scrollHeight <= this.scrollEl.clientHeight + 4) {
+        this.svgEl.classList.remove('visible');
+        return;
+      }
+      this.svgEl.classList.add('visible');
+      clearTimeout(this.hideTimer);
+      this.hideTimer = setTimeout(() => {
+        this.svgEl.classList.remove('visible');
+      }, 850);
+    };
+
+    this.scrollEl.addEventListener('scroll', showTemporarily, { passive: true });
+    this.scrollEl.addEventListener('touchstart', showTemporarily, { passive: true });
+    this.scrollEl.addEventListener('touchmove', showTemporarily, { passive: true });
+    window.addEventListener('resize', () => {
+      this.rebuildGeometry();
+      this.update();
+    }, { passive: true });
+
+    if (typeof ResizeObserver !== 'undefined') {
+      this.ro = new ResizeObserver(() => {
+        this.rebuildGeometry();
+        this.update();
+      });
+      this.ro.observe(this.shellEl);
+    }
+  }
+
+  rebuildGeometry() {
+    if (!this.shellEl || !this.pathEl || !this.svgEl) return;
+    const w = this.shellEl.clientWidth || 0;
+    const h = this.shellEl.clientHeight || 0;
+    const cornerR = (typeof window !== 'undefined' && window.innerWidth <= 860) ? 22 : 18;
+    if (w < 40 || h < 60) return;
+    if (w === this.lastW && h === this.lastH && cornerR === this.lastR) return;
+    this.lastW = w;
+    this.lastH = h;
+    this.lastR = cornerR;
+
+    this.svgEl.setAttribute('viewBox', `0 0 ${w} ${h}`);
+    const inset = 4.5;
+    const r = Math.max(4, cornerR - inset);
+    const arcTheta = 0.22 * (Math.PI / 2); // curve into both top-right and bottom-right corners
+    const cx = w - inset - r;
+    const topCy = inset + r;
+    const botCy = h - inset - r;
+
+    const topStartX = cx + r * Math.sin(arcTheta);
+    const topStartY = topCy - r * Math.cos(arcTheta);
+    const rightX = w - inset;
+
+    const botEndX = cx + r * Math.sin(arcTheta);
+    const botEndY = botCy + r * Math.cos(arcTheta);
+
+    const d = [
+      `M ${topStartX.toFixed(2)} ${topStartY.toFixed(2)}`,
+      `A ${r.toFixed(2)} ${r.toFixed(2)} 0 0 1 ${rightX.toFixed(2)} ${topCy.toFixed(2)}`,
+      `L ${rightX.toFixed(2)} ${botCy.toFixed(2)}`,
+      `A ${r.toFixed(2)} ${r.toFixed(2)} 0 0 1 ${botEndX.toFixed(2)} ${botEndY.toFixed(2)}`
+    ].join(' ');
+
+    this.pathEl.setAttribute('d', d);
+    try {
+      this.totalLen = this.pathEl.getTotalLength();
+    } catch (_) {
+      this.totalLen = Math.max(40, h - inset * 2);
+    }
+  }
+
+  refresh() {
+    this.rebuildGeometry();
+    this.update();
+  }
+
+  update() {
+    if (!this.scrollEl || !this.pathEl || !this.svgEl) return;
+    const ch = this.scrollEl.clientHeight || 0;
+    const sh = this.scrollEl.scrollHeight || 0;
+    if (sh <= ch + 4 || ch <= 0) {
+      this.svgEl.classList.remove('visible');
+      this.pathEl.style.opacity = '0';
+      return;
+    }
+    if (this.totalLen <= 0) this.rebuildGeometry();
+    const total = this.totalLen;
+    if (total <= 0) return;
+
+    this.pathEl.style.opacity = '1';
+    const maxScroll = Math.max(1, sh - ch);
+    const rawScroll = this.scrollEl.scrollTop;
+    const overscrollTop = rawScroll < 0 ? -rawScroll : 0;
+    const overscrollBot = rawScroll > maxScroll ? (rawScroll - maxScroll) : 0;
+    const clampedRatio = Math.max(0, Math.min(1, rawScroll / maxScroll));
+
+    const baseThumbLen = Math.max(36, Math.min(total * 0.42, (ch / sh) * total));
+    const shrink = Math.min(baseThumbLen * 0.48, (overscrollTop + overscrollBot) * 0.35);
+    const thumbLen = Math.max(22, baseThumbLen - shrink);
+    const travel = Math.max(0, total - thumbLen);
+    const offset = overscrollBot > 0 ? travel : (overscrollTop > 0 ? 0 : clampedRatio * travel);
+
+    this.pathEl.style.strokeDasharray = `${thumbLen.toFixed(2)} ${(total + 20).toFixed(2)}`;
+    this.pathEl.style.strokeDashoffset = `${(-offset).toFixed(2)}`;
+  }
+}
+
+/**
  * LucaMusic Main Application Controller
  */
 class App {
@@ -164,6 +300,12 @@ class App {
   initSmoothScrolling() {
     this.contentScroller = new SmoothScrollController(this.contentArea);
     this.queueScroller = new SmoothScrollController(this.queueList);
+    this.curvedScrollbar = new CurvedIslandScrollbar(
+      document.getElementById('contentStageShell'),
+      this.contentArea,
+      document.getElementById('contentCurvedScrollbar'),
+      document.getElementById('contentCurvedScrollbarThumb')
+    );
   }
 
   bindEvents() {
@@ -633,6 +775,8 @@ class App {
     if (this.lyricsBtn) {
       this.lyricsBtn.classList.toggle('active', viewName === 'lyrics');
     }
+    document.getElementById('app')?.classList.toggle('lyrics-active', viewName === 'lyrics');
+    requestAnimationFrame(() => this.curvedScrollbar?.refresh());
 
     // Refresh data after the transition frame starts so the animation runs at a locked 60/120fps
     if (viewName === 'liked') {
@@ -854,10 +998,12 @@ class App {
       const trackId = track.id || track.video_id;
       const rawThumb = track.thumbnail || track.thumbnail_url || track.cover_url || '';
       const thumb = window.upgradeThumbnailUrl
-        ? window.upgradeThumbnailUrl(rawThumb, trackId, 800)
-        : (rawThumb || (trackId ? `https://i.ytimg.com/vi/${trackId}/maxresdefault.jpg` : 'assets/logo.png'));
+        ? window.upgradeThumbnailUrl(rawThumb, trackId, 240)
+        : (rawThumb || (trackId ? `https://i.ytimg.com/vi/${trackId}/hqdefault.jpg` : 'assets/logo.png'));
       track.id = trackId;
-      track.thumbnail = thumb;
+      track.thumbnail = rawThumb
+        ? (window.upgradeThumbnailUrl ? window.upgradeThumbnailUrl(rawThumb, trackId, 800) : rawThumb)
+        : thumb;
 
       const isPlaying = Boolean(curId && curId === trackId);
       const isLikedNow = isLikedList || this.likedIds.has(trackId);
@@ -867,7 +1013,7 @@ class App {
       row.dataset.trackId = trackId;
       row.innerHTML = `
         <div class="row-index">${index + 1}</div>
-        <img src="${thumb}" referrerpolicy="no-referrer" class="row-thumb" loading="lazy" onerror="window.applyHiResThumbFallback?.(this,'${trackId || ''}')">
+        <img src="${thumb}" referrerpolicy="no-referrer" class="row-thumb" decoding="async" onerror="window.applyHiResThumbFallback?.(this,'${trackId || ''}')">
         <div class="row-info">
           <div class="row-title">${track.title}</div>
           <div class="row-artist">${track.artist}</div>
@@ -933,6 +1079,7 @@ class App {
 
     container.innerHTML = '';
     container.appendChild(fragment);
+    requestAnimationFrame(() => this.curvedScrollbar?.refresh());
   }
 
   async loadLikedSongs() {

@@ -192,8 +192,8 @@ private let lucaSoftClipRenderNotify: AURenderCallback = { (
     let frames = Int(inNumberFrames)
     guard frames > 0 else { return noErr }
 
-    let knee: Float = 0.78
-    let ceiling: Float = 0.985
+    let knee: Float = 0.72
+    let ceiling: Float = 0.99
     let headroom: Float = ceiling - knee
     let invHeadroom: Float = 1.0 / headroom
     let rampCoeff: Float = 0.004
@@ -254,8 +254,8 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
     private let playerNode = AVAudioPlayerNode()
     private let varispeedNode = AVAudioUnitVarispeed()
     private let eqNode = AVAudioUnitEQ(numberOfBands: 3)
-    private let volumeBoostThreshold: Float = 0.77 // 100% / 130%
-    private let maxVolumeBoostDb: Float = 5.8      // ~130% clean perceived loudness via soft-knee saturation
+    private let volumeBoostThreshold: Float = 0.67 // 100% / 150%
+    private let maxVolumeBoostDb: Float = 8.5      // ~150% clean perceived loudness via soft-knee saturation
     private let softClipState: UnsafeMutablePointer<LucaSoftClipState> = {
         let ptr = UnsafeMutablePointer<LucaSoftClipState>.allocate(capacity: 1)
         ptr.initialize(to: LucaSoftClipState())
@@ -324,8 +324,10 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
     private var eqMid: Float = 0.0
     private var eqTreble: Float = 0.0
     private var currentVolume: Float = 0.8
+    private let defaultUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
     private var hlsFallbackUrl: String = ""
     private var streamUrlString: String = ""
+    private var streamUserAgent: String = ""
     private var didTryFallback = false
     private var endedEmitted = false
     private var autoPlayPending = true
@@ -607,7 +609,7 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
     private func applyVolumeToOutput(updateHardware: Bool = true) {
         let v = max(0.0, min(1.0, currentVolume))
         let threshold = volumeBoostThreshold
-        let quietEdge: Float = 0.14
+        let quietEdge: Float = 0.12
         let gain: Float
         let boostGain: Float
         let targetHw: Float
@@ -626,7 +628,7 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             boostGain = 1.0
             targetHw = max(0.06, min(1.0, v / threshold))
         } else {
-            // 100%..130% clean preamp loudness boost via zero-pumping soft-knee saturation
+            // 100%..150% clean preamp loudness boost via zero-pumping soft-knee saturation
             let boostFrac = max(0.0, min(1.0, (v - threshold) / max(0.001, 1.0 - threshold)))
             gain = 1.0
             boostGain = powf(10.0, (boostFrac * maxVolumeBoostDb) / 20.0)
@@ -870,13 +872,27 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         return cacheDir.appendingPathComponent("\(key).m4a")
     }
 
-    private func isCacheValid(at fileURL: URL) -> Bool {
+    private func isCacheValid(at fileURL: URL, expectedLength: Int64 = 0) -> Bool {
         guard FileManager.default.fileExists(atPath: fileURL.path),
               let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
               let size = attrs[.size] as? NSNumber else {
             return false
         }
-        return size.int64Value > 8192
+        let byteSize = size.int64Value
+        guard byteSize > 8192 else { return false }
+        if expectedLength > 0 && byteSize < Int64(Double(expectedLength) * 0.90) {
+            return false
+        }
+        if let fh = try? FileHandle(forReadingFrom: fileURL) {
+            defer { try? fh.close() }
+            if let head = try? fh.read(upToCount: 16), let first = head.first {
+                // Reject cached HTML error pages ("<") or JSON error payloads ("{")
+                if first == 0x3C || first == 0x7B {
+                    return false
+                }
+            }
+        }
+        return true
     }
 
     private func touchCacheFile(_ fileURL: URL) {
@@ -947,17 +963,21 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         urlStr: String,
         videoId: String,
         contentLength: Int64,
+        userAgent: String,
         isActiveTrack: Bool,
         generation: Int,
         completion: @escaping (Result<URL, Error>) -> Void
     ) {
         let key = cacheKey(videoId: videoId, urlStr: urlStr)
         let destURL = cachedFileURL(forKey: key)
+        let ua = userAgent.isEmpty ? defaultUserAgent : userAgent
 
-        if isCacheValid(at: destURL) {
+        if isCacheValid(at: destURL, expectedLength: contentLength) {
             touchCacheFile(destURL)
             completion(.success(destURL))
             return
+        } else if FileManager.default.fileExists(atPath: destURL.path) {
+            try? FileManager.default.removeItem(at: destURL)
         }
 
         let partURL = cacheDir.appendingPathComponent("\(key)_\(UUID().uuidString.prefix(8)).part")
@@ -996,7 +1016,10 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             fetchRangeChunk(
                 ranges: ranges,
                 idx: 0,
+                attempt: 0,
+                expectedLength: contentLength,
                 urlStr: urlStr,
+                userAgent: ua,
                 partURL: partURL,
                 isActiveTrack: isActiveTrack,
                 key: key,
@@ -1009,7 +1032,15 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
 
         // Plain GET fallback when contentLength wasn't supplied
         try? FileManager.default.removeItem(at: partURL)
-        fallbackPlainDownload(urlStr: urlStr, partURL: partURL, isActiveTrack: isActiveTrack, key: key, generation: generation) { res in
+        fallbackPlainDownload(
+            urlStr: urlStr,
+            userAgent: ua,
+            expectedLength: contentLength,
+            partURL: partURL,
+            isActiveTrack: isActiveTrack,
+            key: key,
+            generation: generation
+        ) { res in
             switch res {
             case .success: finishWithSuccess()
             case .failure(let err): completion(.failure(err))
@@ -1020,7 +1051,10 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
     private func fetchRangeChunk(
         ranges: [(Int64, Int64)],
         idx: Int,
+        attempt: Int,
+        expectedLength: Int64,
         urlStr: String,
+        userAgent: String,
         partURL: URL,
         isActiveTrack: Bool,
         key: String,
@@ -1036,11 +1070,19 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             }
         }
         if idx >= ranges.count {
-            if isCacheValid(at: partURL) {
+            if isCacheValid(at: partURL, expectedLength: expectedLength) {
                 finishWithSuccess()
             } else {
                 try? FileManager.default.removeItem(at: partURL)
-                fallbackPlainDownload(urlStr: urlStr, partURL: partURL, isActiveTrack: isActiveTrack, key: key, generation: generation) { res in
+                fallbackPlainDownload(
+                    urlStr: urlStr,
+                    userAgent: userAgent,
+                    expectedLength: expectedLength,
+                    partURL: partURL,
+                    isActiveTrack: isActiveTrack,
+                    key: key,
+                    generation: generation
+                ) { res in
                     switch res {
                     case .success: finishWithSuccess()
                     case .failure(let err): completion(.failure(err))
@@ -1058,7 +1100,7 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         }
 
         var req = URLRequest(url: chunkURL)
-        req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
+        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
 
         let task = downloadSession.dataTask(with: req) { [weak self] data, response, error in
             guard let self = self else { return }
@@ -1068,12 +1110,12 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
                     completion(.failure(NSError(domain: "LucaAudio", code: -999, userInfo: [NSLocalizedDescriptionKey: "Cancelled"])))
                     return
                 }
-            } else {
+            } else if idx + 1 >= ranges.count || error != nil {
                 DispatchQueue.main.async { self.prefetchTasks.removeValue(forKey: key) }
             }
 
-            if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
-               let data = data, !data.isEmpty, error == nil {
+            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if (200...299).contains(statusCode), let data = data, !data.isEmpty, error == nil {
                 do {
                     let handle = try FileHandle(forWritingTo: partURL)
                     defer { try? handle.close() }
@@ -1082,7 +1124,10 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
                     self.fetchRangeChunk(
                         ranges: ranges,
                         idx: idx + 1,
+                        attempt: 0,
+                        expectedLength: expectedLength,
                         urlStr: urlStr,
+                        userAgent: userAgent,
                         partURL: partURL,
                         isActiveTrack: isActiveTrack,
                         key: key,
@@ -1094,13 +1139,54 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
                     try? FileManager.default.removeItem(at: partURL)
                     completion(.failure(error))
                 }
-            } else {
+                return
+            }
+
+            // Auth/expiry 403/410: fail fast immediately so HLS fallback or fresh visitorData retry happens in <400ms
+            if statusCode == 403 || statusCode == 410 {
+                if !isActiveTrack {
+                    DispatchQueue.main.async { self.prefetchTasks.removeValue(forKey: key) }
+                }
                 try? FileManager.default.removeItem(at: partURL)
-                self.fallbackPlainDownload(urlStr: urlStr, partURL: partURL, isActiveTrack: isActiveTrack, key: key, generation: generation) { res in
-                    switch res {
-                    case .success: finishWithSuccess()
-                    case .failure(let err): completion(.failure(err))
-                    }
+                completion(.failure(NSError(domain: "LucaAudio", code: statusCode, userInfo: [NSLocalizedDescriptionKey: "Stream HTTP \(statusCode)"])))
+                return
+            }
+
+            // Transient glitch / empty chunk: retry the same chunk once after 250ms before falling back
+            if attempt < 1 {
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                    guard let self = self else { return }
+                    self.fetchRangeChunk(
+                        ranges: ranges,
+                        idx: idx,
+                        attempt: attempt + 1,
+                        expectedLength: expectedLength,
+                        urlStr: urlStr,
+                        userAgent: userAgent,
+                        partURL: partURL,
+                        isActiveTrack: isActiveTrack,
+                        key: key,
+                        generation: generation,
+                        finishWithSuccess: finishWithSuccess,
+                        completion: completion
+                    )
+                }
+                return
+            }
+
+            try? FileManager.default.removeItem(at: partURL)
+            self.fallbackPlainDownload(
+                urlStr: urlStr,
+                userAgent: userAgent,
+                expectedLength: expectedLength,
+                partURL: partURL,
+                isActiveTrack: isActiveTrack,
+                key: key,
+                generation: generation
+            ) { res in
+                switch res {
+                case .success: finishWithSuccess()
+                case .failure(let err): completion(.failure(err))
                 }
             }
         }
@@ -1123,6 +1209,8 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
 
     private func fallbackPlainDownload(
         urlStr: String,
+        userAgent: String,
+        expectedLength: Int64,
         partURL: URL,
         isActiveTrack: Bool,
         key: String,
@@ -1134,7 +1222,7 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
         var req = URLRequest(url: url)
-        req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
+        req.setValue(userAgent.isEmpty ? defaultUserAgent : userAgent, forHTTPHeaderField: "User-Agent")
 
         let task = downloadSession.downloadTask(with: req) { [weak self] tmpURL, response, error in
             guard let self = self else { return }
@@ -1164,9 +1252,9 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
                     try? FileManager.default.removeItem(at: partURL)
                 }
                 try FileManager.default.moveItem(at: tmpURL, to: partURL)
-                guard self.isCacheValid(at: partURL) else {
+                guard self.isCacheValid(at: partURL, expectedLength: expectedLength) else {
                     try? FileManager.default.removeItem(at: partURL)
-                    completion(.failure(NSError(domain: "LucaAudio", code: -13, userInfo: [NSLocalizedDescriptionKey: "Downloaded file too small"])))
+                    completion(.failure(NSError(domain: "LucaAudio", code: -13, userInfo: [NSLocalizedDescriptionKey: "Downloaded file invalid or incomplete"])))
                     return
                 }
                 completion(.success(()))
@@ -1532,8 +1620,9 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         }
 
         usingFallbackPlayer = true
+        let ua = streamUserAgent.isEmpty ? defaultUserAgent : streamUserAgent
         let headers: [String: String] = [
-            "User-Agent": "AppleCoreMedia/1.0.0.24A5264n (iPhone; U; CPU OS 27_3 like Mac OS X; en_us)"
+            "User-Agent": ua
         ]
         let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
         let item = AVPlayerItem(asset: asset)
@@ -1771,6 +1860,8 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
         let hls = call.getString("hlsUrl") ?? ""
+        let userAgent = call.getString("userAgent") ?? ""
+        let bypassCache = call.getBool("bypassCache") ?? false
         let videoId = call.getString("videoId") ?? ""
         let contentLen = Int64(call.getDouble("contentLength") ?? 0.0)
         let dur = call.getDouble("duration") ?? 0.0
@@ -1804,6 +1895,7 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             self.expectedDuration = dur > 0 ? dur : 0.0
             self.hlsFallbackUrl = hls
             self.streamUrlString = urlStr
+            self.streamUserAgent = userAgent
             self.didTryFallback = false
             self.endedEmitted = false
             self.autoPlayPending = autoPlay
@@ -1811,6 +1903,14 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             self.nowPlayingTitle = title
             self.nowPlayingArtist = artist
             self.nowPlayingAlbum = album.isEmpty ? "LucaMusic" : album
+
+            let key = self.cacheKey(videoId: videoId, urlStr: urlStr)
+            if let pendingPrefetch = self.prefetchTasks.removeValue(forKey: key) {
+                pendingPrefetch.cancel()
+            }
+            if bypassCache {
+                try? FileManager.default.removeItem(at: self.cachedFileURL(forKey: key))
+            }
 
             self.fetchArtworkIfNeeded(artworkUrl, generation: gen)
             self.updateNowPlayingInfo()
@@ -1829,6 +1929,7 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
                 urlStr: urlStr,
                 videoId: videoId,
                 contentLength: contentLen,
+                userAgent: userAgent,
                 isActiveTrack: true,
                 generation: gen
             ) { [weak self] result in
@@ -1860,6 +1961,7 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
         let videoId = call.getString("videoId") ?? ""
+        let userAgent = call.getString("userAgent") ?? ""
         let contentLen = Int64(call.getDouble("contentLength") ?? 0.0)
         if shouldStreamViaFallback(url: url, contentLength: contentLen) {
             call.resolve(["ok": false])
@@ -1868,7 +1970,7 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
 
         let key = cacheKey(videoId: videoId, urlStr: urlStr)
         let destURL = cachedFileURL(forKey: key)
-        if isCacheValid(at: destURL) {
+        if isCacheValid(at: destURL, expectedLength: contentLen) {
             call.resolve(["ok": true, "cached": true])
             return
         }
@@ -1884,6 +1986,7 @@ public class LucaAudioPlugin: CAPPlugin, CAPBridgedPlugin {
                 urlStr: urlStr,
                 videoId: videoId,
                 contentLength: contentLen,
+                userAgent: userAgent,
                 isActiveTrack: false,
                 generation: -1
             ) { _ in }

@@ -104,7 +104,8 @@
       </aside>
 
       <!-- Center Glass Stage -->
-      <main id="contentArea" class="content-area">
+      <div class="content-stage-shell" id="contentStageShell">
+        <main id="contentArea" class="content-area">
         <!-- 1. LIKED SONGS VIEW -->
         <section id="likedView" class="view-panel active">
           <div class="collection-header">
@@ -241,6 +242,10 @@
           </div>
         </section>
       </main>
+        <svg id="contentCurvedScrollbar" class="curved-scrollbar" aria-hidden="true">
+          <path id="contentCurvedScrollbarThumb" class="curved-scrollbar-thumb" fill="none" stroke-linecap="round"></path>
+        </svg>
+      </div>
 
       <!-- Collapsible Glass Queue Sheet -->
       <aside id="queueDrawer" class="queue-drawer hidden">
@@ -319,11 +324,6 @@
       <!-- Playback Controls & Seekbar -->
       <div class="player-center">
         <div class="player-controls">
-          <button id="shuffleBtn" class="control-btn" type="button">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M16 4h4v4M4 20 20 4M20 16v4h-4M15 15l5 5M4 4l5 5"/>
-            </svg>
-          </button>
           <button id="prevBtn" class="control-btn" type="button">
             <svg viewBox="0 0 24 24" fill="currentColor">
               <path d="M6 6h2v12H6V6zm3.5 6 8.5 6V6l-8.5 6z"/>
@@ -342,18 +342,15 @@
               <path d="M16 6h2v12h-2V6zM6 18l8.5-6L6 6v12z"/>
             </svg>
           </button>
-          <button id="repeatBtn" class="control-btn" type="button">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
-              <path d="m17 3 4 4-4 4M3 11V9a2 2 0 0 1 2-2h16M7 21l-4-4 4-4m14-2v2a2 2 0 0 1-2 2H3"/>
-            </svg>
-          </button>
         </div>
 
         <div class="seekbar-container">
           <span id="currentTime">0:00</span>
           <div id="seekWrapper" class="slider-wrapper">
             <div id="seekTrack" class="slider-track">
-              <div id="seekFill" class="slider-fill"></div>
+              <div class="slider-track-clip">
+                <div id="seekFill" class="slider-fill"></div>
+              </div>
               <div id="seekThumb" class="slider-thumb"></div>
             </div>
             <div id="seekTooltip" class="seek-tooltip">0:00</div>
@@ -372,7 +369,9 @@
           </button>
           <div id="volumeWrapper" class="slider-wrapper">
             <div id="volumeTrack" class="slider-track">
-              <div id="volumeFill" class="slider-fill"></div>
+              <div class="slider-track-clip">
+                <div id="volumeFill" class="slider-fill"></div>
+              </div>
               <div id="volumeThumb" class="slider-thumb"></div>
             </div>
           </div>
@@ -386,13 +385,6 @@
 
       <!-- Utility Controls -->
       <div class="player-right">
-        <button id="videoBgBtn" class="control-btn active" type="button">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
-            <rect x="2.5" y="5.5" width="13.5" height="13" rx="2.8"/>
-            <path d="m16 10.2 5.2-3v9.6l-5.2-3v-3.6z"/>
-          </svg>
-        </button>
-
         <div class="speed-menu-container">
           <button id="speedBtn" class="control-btn" type="button">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">

@@ -390,25 +390,26 @@ class MusicPlayer {
   }
 
   initVideoBgControls() {
-    if (!this.videoBgBtn) return;
-    this.videoBgBtn.classList.toggle('active', Boolean(this.videoBgEnabled));
+    if (this.videoBgBtn) {
+      this.videoBgBtn.classList.toggle('active', Boolean(this.videoBgEnabled));
 
-    this.videoBgBtn.addEventListener('click', () => {
-      this.videoBgEnabled = !this.videoBgEnabled;
-      this.videoBgBtn.classList.toggle('active', this.videoBgEnabled);
+      this.videoBgBtn.addEventListener('click', () => {
+        this.videoBgEnabled = !this.videoBgEnabled;
+        this.videoBgBtn.classList.toggle('active', this.videoBgEnabled);
 
-      if (!this.videoBgEnabled) {
-        this.stopVideoBackground();
-        window.app?.showToast("Music video background disabled");
-        return;
-      }
+        if (!this.videoBgEnabled) {
+          this.stopVideoBackground();
+          window.app?.showToast("Music video background disabled");
+          return;
+        }
 
-      if (this.currentTrack) {
-        this.loadMusicVideoForTrack(this.currentTrack, true);
-      } else {
-        window.app?.showToast("Music video background enabled");
-      }
-    });
+        if (this.currentTrack) {
+          this.loadMusicVideoForTrack(this.currentTrack, true);
+        } else {
+          window.app?.showToast("Music video background enabled");
+        }
+      });
+    }
 
     if (this.bgMusicVideo) {
       this.bgMusicVideo.addEventListener('error', () => {
@@ -669,7 +670,7 @@ class MusicPlayer {
   applyVolumeUIOnly(val, { skipSliderTransform = false } = {}) {
     const clamped = Math.max(0, Math.min(1, Number(val) || 0));
     this.volume = clamped;
-    this.volumeWrapper?.classList.toggle('volume-boosted', clamped > 0.775);
+    this.volumeWrapper?.classList.toggle('volume-boosted', clamped > 0.675);
     if (!skipSliderTransform) {
       if (this.volumeSliderCtrl) {
         this.volumeSliderCtrl.sync(clamped);
@@ -942,7 +943,7 @@ class MusicPlayer {
     });
 
     let lastVolIpcAt = 0;
-    let wasBoosted = this.volume > 0.775;
+    let wasBoosted = this.volume > 0.675;
     this.volumeSliderCtrl = this.attachSmoothSlider({
       wrapper: this.volumeWrapper,
       track: this.volumeTrack,
@@ -951,14 +952,14 @@ class MusicPlayer {
       getInitialRatio: () => this.volume,
       canDrag: () => true,
       onDragStart: () => {
-        wasBoosted = this.volume > 0.775;
+        wasBoosted = this.volume > 0.675;
         this.isChangingVolume = true;
         this.volumeSyncIgnoreUntil = performance.now() + 1200;
         this.triggerHaptic('selection');
       },
       onPreview: (ratio) => {
         this.volumeSyncIgnoreUntil = performance.now() + 1200;
-        const isBoosted = ratio > 0.775;
+        const isBoosted = ratio > 0.675;
         if (isBoosted !== wasBoosted) {
           wasBoosted = isBoosted;
           this.triggerHaptic('selection');
@@ -1235,6 +1236,7 @@ class MusicPlayer {
 
     this.audio.addEventListener('play', () => {
       this.isPlaying = true;
+      this.consecutiveFailures = 0;
       if (!this.nativeAudio) {
         this.applyPlaybackRate();
       }
@@ -1485,6 +1487,8 @@ class MusicPlayer {
         await this.nativeAudio.loadTrack({
           url: data.stream_url,
           hlsUrl: data.hls_url || '',
+          userAgent: data.user_agent || '',
+          bypassCache: Boolean(forceFresh),
           videoId: data.id || videoId,
           contentLength: Number(data.contentLength) || 0,
           duration: resolvedDur,
@@ -1531,7 +1535,6 @@ class MusicPlayer {
       }
 
       if (currentSession !== this.currentPlaySession) return;
-      this.consecutiveFailures = 0;
       this.updateMediaSessionMetadata();
 
       // Defer music video lookup slightly so the primary audio file gets full bandwidth first
@@ -1591,6 +1594,7 @@ class MusicPlayer {
       if (expectedSession !== this.currentPlaySession || !data?.stream_url) return;
       this.nativeAudio.prefetchTrack({
         url: data.stream_url,
+        userAgent: data.user_agent || '',
         videoId: data.id || nextId,
         contentLength: Number(data.contentLength) || 0
       });
@@ -1752,27 +1756,31 @@ class MusicPlayer {
   toggleRepeat() {
     if (this.repeatMode === 'none') {
       this.repeatMode = 'all';
-      this.repeatBtn.classList.add('active');
+      this.repeatBtn?.classList.add('active');
     } else if (this.repeatMode === 'all') {
       this.repeatMode = 'one';
-      this.repeatBtn.classList.add('active');
-      this.repeatBtn.innerHTML = `
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
-          <path d="m17 3 4 4-4 4"></path>
-          <path d="M3 11V9a2 2 0 0 1 2-2h16"></path>
-          <path d="m7 21-4-4 4-4"></path>
-          <path d="M21 13v2a2 2 0 0 1-2 2H3"></path>
-          <text x="12" y="14.5" text-anchor="middle" font-size="7.5" font-weight="700" fill="currentColor" stroke="none">1</text>
-        </svg>
-      `;
+      this.repeatBtn?.classList.add('active');
+      if (this.repeatBtn) {
+        this.repeatBtn.innerHTML = `
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+            <path d="m17 3 4 4-4 4"></path>
+            <path d="M3 11V9a2 2 0 0 1 2-2h16"></path>
+            <path d="m7 21-4-4 4-4"></path>
+            <path d="M21 13v2a2 2 0 0 1-2 2H3"></path>
+            <text x="12" y="14.5" text-anchor="middle" font-size="7.5" font-weight="700" fill="currentColor" stroke="none">1</text>
+          </svg>
+        `;
+      }
     } else {
       this.repeatMode = 'none';
-      this.repeatBtn.classList.remove('active');
-      this.repeatBtn.innerHTML = `
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
-          <path d="m17 3 4 4-4 4M3 11V9a2 2 0 0 1 2-2h16M7 21l-4-4 4-4m14-2v2a2 2 0 0 1-2 2H3"/>
-        </svg>
-      `;
+      this.repeatBtn?.classList.remove('active');
+      if (this.repeatBtn) {
+        this.repeatBtn.innerHTML = `
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+            <path d="m17 3 4 4-4 4M3 11V9a2 2 0 0 1 2-2h16M7 21l-4-4 4-4m14-2v2a2 2 0 0 1-2 2H3"/>
+          </svg>
+        `;
+      }
     }
   }
 
